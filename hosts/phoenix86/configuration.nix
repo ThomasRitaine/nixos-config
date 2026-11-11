@@ -12,6 +12,7 @@
     ./users.nix
     ./nginx.nix
     ./thermal.nix
+    ./stability.nix
     ../../modules/nixos/server/common.nix
     ../../modules/nixos/cloudflared.nix
     ../../modules/nixos/docker.nix
