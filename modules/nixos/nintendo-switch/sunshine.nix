@@ -44,8 +44,11 @@ in
 
   # Swap A/B and X/Y on the Sunshine virtual pad only, so Moonlight's
   # Switch-style on-screen layout matches the physical 8BitDo buttons.
+  # The glob covers both the old name ("Sunshine X-Box One (virtual) pad") and the
+  # libvirtualhid one ("Sunshine (libvirtualhid) X-Box One Controller"). It does not
+  # match the evsieve output ("Sunshine Moonlight Switch Pad"), so the rule cannot loop.
   services.udev.extraRules = ''
-    ACTION=="add", SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="Sunshine X-Box One (virtual) pad", TAG+="systemd", ENV{SYSTEMD_WANTS}="sunshine-pad-remap@$kernel.service"
+    ACTION=="add", SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="Sunshine*X-Box One*", TAG+="systemd", ENV{SYSTEMD_WANTS}="sunshine-pad-remap@$kernel.service"
   '';
 
   systemd.services."sunshine-pad-remap@" = {
