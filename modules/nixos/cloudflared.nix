@@ -25,7 +25,15 @@
         ingress = {
           "phoenix86-thomas.ritaine.com" = {
             service = "https://localhost:443";
-            originRequest = { noTLSVerify = true; };
+            originRequest = {
+              noTLSVerify = true;
+            };
+          };
+          "phoenix86.thomas.ritaine.com" = {
+            service = "https://localhost:443";
+            originRequest = {
+              noTLSVerify = true;
+            };
           };
           "ssh-phoenix86-thomas.ritaine.com" = {
             service = "ssh://localhost:22";
