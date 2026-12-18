@@ -9,7 +9,12 @@
   # MagicDNS suffix. Must match dns.base_domain in headscale.nix (asserted there).
   tailnetDomain ? "internal",
 }:
-{ config, lib, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 
 let
   tailnetDelegate = "systemd/dns-delegate.d/tailnet.dns-delegate";
@@ -94,6 +99,14 @@ in
     checkReversePath = "loose";
     allowedUDPPorts = [ 41641 ];
     trustedInterfaces = [ "tailscale0" ];
+  };
+
+  # Prevent systemd-resolved from silently disabling 127.0.0.53:53 if an old
+  # instance is slow to exit during an I/O stall. Skipped on hosts where
+  # AdGuard Home owns port 53 (DNSStubListener = "no").
+  systemd.services.systemd-resolved.serviceConfig = lib.mkIf (!config.services.adguardhome.enable) {
+    RestartSec = "5s";
+    ExecStartPost = "+${pkgs.bash}/bin/bash -c 'sleep 1; ${pkgs.iproute2}/bin/ss -H -lnt src 127.0.0.53 sport = :53 | ${pkgs.gnugrep}/bin/grep -q .'";
   };
 
   services.resolved.enable = true;
