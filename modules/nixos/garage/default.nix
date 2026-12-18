@@ -17,19 +17,19 @@
 
   config = {
     age.secrets.garage-rpc-secret = {
-      file = ../../secrets/servers/garage-rpc-secret.age;
+      file = ../../../secrets/servers/garage-rpc-secret.age;
       owner = "garage";
       group = "garage";
     };
 
     age.secrets.garage-bootstrap-peers = {
-      file = ../../secrets/servers/garage-bootstrap-peers.age;
+      file = ../../../secrets/servers/garage-bootstrap-peers.age;
       owner = "garage";
       group = "garage";
     };
 
     age.secrets.garage-metrics-token = {
-      file = ../../secrets/servers/garage-metrics-token.age;
+      file = ../../../secrets/servers/garage-metrics-token.age;
       owner = "garage";
       group = "garage";
     };

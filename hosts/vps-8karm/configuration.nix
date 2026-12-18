@@ -13,7 +13,8 @@
     ../../modules/nixos/beszel-hub.nix
     ../../modules/nixos/fish.nix
     ../../modules/nixos/docker.nix
-    (import ../../modules/nixos/garage.nix { traefikEnable = true; })
+    (import ../../modules/nixos/garage { traefikEnable = true; })
+    ../../modules/nixos/garage/cli-read-only.nix
     ../../modules/nixos/headscale.nix
     (import ../../modules/nixos/restic {
       inherit config lib pkgs;

@@ -10,7 +10,7 @@
     ../../modules/nixos/server/common.nix
     ../../modules/nixos/beszel-agent.nix
     (import ../../modules/nixos/tailscale.nix { tags = [ ]; })
-    (import ../../modules/nixos/garage.nix { })
+    (import ../../modules/nixos/garage { })
     (import ../../modules/nixos/restic { inherit config lib pkgs; })
     ./users.nix
   ];

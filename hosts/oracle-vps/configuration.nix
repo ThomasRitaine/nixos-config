@@ -12,8 +12,8 @@
     ../../modules/nixos/beszel-agent.nix
     ../../modules/nixos/foldingathome.nix
     (import ../../modules/nixos/restic { inherit config lib pkgs; })
-    (import ../../modules/nixos/garage.nix { })
-    ../../modules/nixos/garage-rsyncnet.nix
+    (import ../../modules/nixos/garage { })
+    ../../modules/nixos/garage/rsyncnet.nix
     (import ../../modules/nixos/tailscale.nix { })
     ./users.nix
   ];

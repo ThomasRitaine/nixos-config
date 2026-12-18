@@ -24,7 +24,7 @@
       bypassHeadscaleDns = true;
       tags = [ "tag:home" ];
     })
-    (import ../../modules/nixos/garage.nix { })
+    (import ../../modules/nixos/garage { })
     ./garage-external-drive.nix
     (import ../../modules/nixos/restic { inherit config lib pkgs; })
   ];

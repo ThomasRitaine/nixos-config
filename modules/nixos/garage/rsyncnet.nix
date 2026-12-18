@@ -8,11 +8,11 @@
 lib.mkIf (config.networking.hostName == "orarm") {
   age.secrets = {
     rsyncnet-ssh-key = {
-      file = ../../secrets/servers/rsyncnet-ssh-key.age;
+      file = ../../../secrets/servers/rsyncnet-ssh-key.age;
       owner = "root";
     };
     rsyncnet-user = {
-      file = ../../secrets/servers/rsyncnet-user.age;
+      file = ../../../secrets/servers/rsyncnet-user.age;
     };
   };
 
