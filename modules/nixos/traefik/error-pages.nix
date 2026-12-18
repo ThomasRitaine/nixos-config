@@ -31,7 +31,7 @@ in
     after = [ "network.target" ];
 
     environment = {
-      TEMPLATE_NAME = "orient";
+      TEMPLATE_NAME = "cats";
       LOG_LEVEL = "warn";
       LISTEN_ADDR = "127.0.0.1";
       LISTEN_PORT = "8085";
