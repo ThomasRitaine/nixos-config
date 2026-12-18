@@ -12,6 +12,7 @@
     ./users.nix
     ./nginx.nix
     ./thermal.nix
+    ./home-assistant.nix
     ./stability.nix
     ../../modules/nixos/server/common.nix
     ../../modules/nixos/cloudflared.nix
