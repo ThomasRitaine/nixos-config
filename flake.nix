@@ -37,6 +37,11 @@
     };
 
     nixos-hardware.url = "github:nixos/nixos-hardware/master";
+
+    antigravity-nix = {
+      url = "github:jacopone/antigravity-nix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs =
