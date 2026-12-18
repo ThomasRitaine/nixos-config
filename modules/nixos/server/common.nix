@@ -24,5 +24,12 @@
   # Prevent copy fail exploit
   boot.blacklistedKernelModules = [ "algif_aead" ];
 
+  # Prevent coredump storms from amplifying disk I/O stalls
+  # (supersedes systemd.coredump.extraConfig in NixOS 26.05+)
+  systemd.coredump.settings.Coredump = {
+    Storage = "none";
+    ProcessSizeMax = "0";
+  };
+
   environment.systemPackages = with pkgs; [ git ];
 }
