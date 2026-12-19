@@ -34,7 +34,8 @@
           "beszel-agent.service",
           "beszel-hub.service",
           "tor.service",
-          "systemd-resolved.service"
+          "systemd-resolved.service",
+          "cinemistou-reqd.service"
         ];
         var allowedVerbs = [
           "start",

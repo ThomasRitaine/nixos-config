@@ -1,0 +1,21 @@
+{
+  "agentMode": "",
+  "toolPermission": "request-review",
+  "enableTerminalSandbox": true,
+  "allowNonWorkspaceAccess": false,
+  "disableSlashCommands": true,
+  "permissions": {
+    "allow": [
+      "mcp(cinemistou/*)"
+    ],
+    "deny": [
+      "command(*)",
+      "read_file(*)",
+      "write_file(*)",
+      "edit_file(*)",
+      "read_url(*)",
+      "execute_url(*)",
+      "download_url(*)"
+    ]
+  }
+}

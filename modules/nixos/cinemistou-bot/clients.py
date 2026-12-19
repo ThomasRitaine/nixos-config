@@ -1,0 +1,653 @@
+#!/usr/bin/env python3
+"""Service clients (Docker IP resolver, Prowlarr, Radarr, Sonarr, Jellyfin, qBittorrent, ntfy)."""
+
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import re
+import socket
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from typing import Any
+
+APPS_BASE = Path("/home/app-manager/applications/cinemistou")
+BOT_QBT_CATEGORY = "cinemistou-bot"
+BOT_QBT_SAVEPATH = "/downloads/completed/cinemistou-bot"
+
+
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, sock_path: str, timeout: float = 5.0) -> None:
+        super().__init__("localhost", timeout=timeout)
+        self._sock_path = sock_path
+
+    def connect(self) -> None:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(self._sock_path)
+        self.sock = sock
+
+
+class DockerResolver:
+    """Resolve Docker container IPs over /var/run/docker.sock without hardcoding IPs."""
+
+    def __init__(self, sock_path: str = "/var/run/docker.sock", ttl_sec: int = 60) -> None:
+        self.sock_path = sock_path
+        self.ttl_sec = ttl_sec
+        self._lock = threading.Lock()
+        self._cache: dict[str, tuple[str, float]] = {}
+
+    def invalidate(self, container: str) -> None:
+        with self._lock:
+            self._cache.pop(container, None)
+
+    def get_ip(
+        self,
+        container: str,
+        preferred_networks: tuple[str, ...] = ("cinemistou_default", "traefik"),
+    ) -> str:
+        now = time.monotonic()
+        with self._lock:
+            cached = self._cache.get(container)
+            if cached and cached[1] > now:
+                return cached[0]
+
+        conn = _UnixHTTPConnection(self.sock_path, timeout=5.0)
+        try:
+            conn.request("GET", f"/containers/{urllib.parse.quote(container)}/json")
+            resp = conn.getresponse()
+            body = resp.read()
+            if resp.status != 200:
+                raise RuntimeError(f"Docker inspect {container} returned HTTP {resp.status}")
+            info = json.loads(body.decode("utf-8"))
+        finally:
+            conn.close()
+
+        networks = (info.get("NetworkSettings") or {}).get("Networks") or {}
+        ip = ""
+        for net_name in preferred_networks:
+            candidate = (networks.get(net_name) or {}).get("IPAddress") or ""
+            if candidate:
+                ip = candidate
+                break
+        if not ip:
+            for net in networks.values():
+                candidate = (net or {}).get("IPAddress") or ""
+                if candidate:
+                    ip = candidate
+                    break
+        if not ip:
+            raise RuntimeError(f"No IPv4 address found for container '{container}'")
+
+        with self._lock:
+            self._cache[container] = (ip, now + self.ttl_sec)
+        return ip
+
+
+def _read_xml_apikey(path: Path) -> str:
+    if not path.is_file():
+        return ""
+    try:
+        root = ET.parse(path).getroot()
+        el = root.find("ApiKey")
+        return (el.text or "").strip() if el is not None else ""
+    except (OSError, ET.ParseError):
+        return ""
+
+
+def _read_bazarr_apikey(path: Path) -> str:
+    if not path.is_file():
+        return ""
+    try:
+        in_auth = False
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            if not line.startswith((" ", "\t")):
+                in_auth = line.strip() == "auth:"
+                continue
+            if in_auth:
+                m = re.match(r"^\s+apikey:\s*['\"]?([^'\"#\s]+)['\"]?", line)
+                if m:
+                    return m.group(1).strip()
+    except OSError:
+        return ""
+    return ""
+
+
+class SecretLoader:
+    """Load local Arr/Prowlarr/Bazarr/Jellyfin/ntfy keys from env or config files."""
+
+    def __init__(self, base_dir: Path = APPS_BASE) -> None:
+        self.base_dir = base_dir
+
+    def radarr_key(self) -> str:
+        return os.environ.get("RADARR_API_KEY") or _read_xml_apikey(
+            self.base_dir / "radarr" / "config.xml"
+        )
+
+    def sonarr_key(self) -> str:
+        return os.environ.get("SONARR_API_KEY") or _read_xml_apikey(
+            self.base_dir / "sonarr" / "config.xml"
+        )
+
+    def prowlarr_key(self) -> str:
+        return os.environ.get("PROWLARR_API_KEY") or _read_xml_apikey(
+            self.base_dir / "prowlarr" / "config.xml"
+        )
+
+    def bazarr_key(self) -> str:
+        return os.environ.get("BAZARR_API_KEY") or _read_bazarr_apikey(
+            self.base_dir / "bazarr" / "config" / "config" / "config.yaml"
+        )
+
+    def jellyfin_key(self) -> str:
+        return os.environ.get("JELLYFIN_API_KEY", "").strip()
+
+    def ntfy_token(self) -> str:
+        return os.environ.get("NTFY_TOKEN", "").strip()
+
+    def ntfy_topic(self) -> str:
+        return os.environ.get("NTFY_TOPIC", "cinemistou").strip() or "cinemistou"
+
+    def bot_public_base_url(self) -> str:
+        return os.environ.get("BOT_PUBLIC_BASE_URL", "https://bot.cinemistou.com").rstrip("/")
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        return None
+
+
+def _http_json(
+    url: str,
+    *,
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+    payload: Any = None,
+    timeout: float = 30.0,
+) -> Any:
+    data = None
+    hdrs = dict(headers or {})
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        hdrs.setdefault("Content-Type", "application/json")
+    req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read()
+        if not raw:
+            return None
+        return json.loads(raw.decode("utf-8"))
+
+
+class ProwlarrClient:
+    def __init__(
+        self,
+        resolver: DockerResolver,
+        secrets: SecretLoader,
+        *,
+        container: str = "prowlarr",
+        port: int = 9696,
+        cache_ttl: int = 900,
+    ) -> None:
+        self.resolver = resolver
+        self.secrets = secrets
+        self.container = container
+        self.port = port
+        self.cache_ttl = cache_ttl
+        self._lock = threading.Lock()
+        self._indexers: dict[int, dict[str, Any]] = {}
+        self._cache_expiry = 0.0
+
+    def _base_url(self) -> str:
+        return f"http://{self.resolver.get_ip(self.container)}:{self.port}"
+
+    def _headers(self) -> dict[str, str]:
+        key = self.secrets.prowlarr_key()
+        if not key:
+            raise RuntimeError("Missing Prowlarr API key")
+        return {"X-Api-Key": key}
+
+    def get_indexers(self, *, force_refresh: bool = False) -> dict[int, dict[str, Any]]:
+        now = time.monotonic()
+        with self._lock:
+            if not force_refresh and self._indexers and now < self._cache_expiry:
+                return dict(self._indexers)
+
+        try:
+            raw = _http_json(f"{self._base_url()}/api/v1/indexer", headers=self._headers(), timeout=15.0)
+        except Exception:
+            self.resolver.invalidate(self.container)
+            raise
+
+        mapping: dict[int, dict[str, Any]] = {}
+        for item in raw or []:
+            idx_id = int(item.get("id") or 0)
+            lang = str(item.get("language") or "")
+            privacy = str(item.get("privacy") or "public")
+            mapping[idx_id] = {
+                "id": idx_id,
+                "name": str(item.get("name") or ""),
+                "enable": bool(item.get("enable")),
+                "protocol": str(item.get("protocol") or ""),
+                "language": lang,
+                "privacy": privacy,
+                "definition_name": str(item.get("definitionName") or ""),
+                "is_french": lang.lower() == "fr-fr",
+                "is_private": privacy in ("private", "semiPrivate"),
+            }
+
+        with self._lock:
+            self._indexers = mapping
+            self._cache_expiry = now + self.cache_ttl
+        return dict(mapping)
+
+    def fetch_torrent_or_magnet(self, download_url: str, timeout: float = 30.0) -> tuple[bytes | None, str | None]:
+        """Follow Prowlarr proxy download URL; returns (torrent_bytes, magnet_url)."""
+        if download_url.startswith("magnet:"):
+            return None, download_url
+
+        parsed = urllib.parse.urlparse(download_url)
+        target = download_url
+        if parsed.hostname in ("prowlarr", "127.0.0.1", "localhost"):
+            ip = self.resolver.get_ip(self.container)
+            netloc = f"{ip}:{parsed.port or self.port}"
+            target = urllib.parse.urlunparse(parsed._replace(netloc=netloc))
+
+        opener = urllib.request.build_opener(_NoRedirectHandler())
+        req = urllib.request.Request(target, headers={"User-Agent": "cinemistou-reqd/1.0"})
+        for _ in range(5):
+            try:
+                with opener.open(req, timeout=timeout) as resp:
+                    return resp.read(), None
+            except urllib.error.HTTPError as exc:
+                if exc.code in (301, 302, 303, 307, 308):
+                    loc = exc.headers.get("Location") or ""
+                    if loc.startswith("magnet:"):
+                        return None, loc
+                    if not loc:
+                        raise
+                    target = urllib.parse.urljoin(target, loc)
+                    req = urllib.request.Request(target, headers={"User-Agent": "cinemistou-reqd/1.0"})
+                    continue
+                raise
+        raise RuntimeError("Too many redirects fetching torrent from Prowlarr")
+
+
+class RadarrClient:
+    def __init__(self, resolver: DockerResolver, secrets: SecretLoader, container: str = "radarr", port: int = 7878) -> None:
+        self.resolver = resolver
+        self.secrets = secrets
+        self.container = container
+        self.port = port
+
+    def _base_url(self) -> str:
+        return f"http://{self.resolver.get_ip(self.container)}:{self.port}"
+
+    def _headers(self) -> dict[str, str]:
+        key = self.secrets.radarr_key()
+        if not key:
+            raise RuntimeError("Missing Radarr API key")
+        return {"X-Api-Key": key}
+
+    def lookup(self, term: str) -> list[dict[str, Any]]:
+        q = urllib.parse.urlencode({"term": term})
+        return _http_json(f"{self._base_url()}/api/v3/movie/lookup?{q}", headers=self._headers(), timeout=20.0) or []
+
+    def get_movie_by_tmdb(self, tmdb_id: int) -> dict[str, Any] | None:
+        items = _http_json(
+            f"{self._base_url()}/api/v3/movie?tmdbId={tmdb_id}",
+            headers=self._headers(),
+            timeout=15.0,
+        ) or []
+        return items[0] if items else None
+
+    def get_movie(self, movie_id: int) -> dict[str, Any]:
+        return _http_json(f"{self._base_url()}/api/v3/movie/{movie_id}", headers=self._headers(), timeout=15.0)
+
+    def add_unmonitored(
+        self,
+        lookup_item: dict[str, Any],
+        *,
+        root_folder: str = "/media/movies",
+        quality_profile_id: int = 4,
+    ) -> dict[str, Any]:
+        payload = dict(lookup_item)
+        payload["monitored"] = False
+        payload["rootFolderPath"] = root_folder
+        payload["qualityProfileId"] = quality_profile_id
+        payload["minimumAvailability"] = "released"
+        payload["addOptions"] = {"searchForMovie": False}
+        return _http_json(
+            f"{self._base_url()}/api/v3/movie",
+            method="POST",
+            headers=self._headers(),
+            payload=payload,
+            timeout=20.0,
+        )
+
+    def get_releases(self, movie_id: int) -> list[dict[str, Any]]:
+        return _http_json(
+            f"{self._base_url()}/api/v3/release?movieId={movie_id}",
+            headers=self._headers(),
+            timeout=90.0,
+        ) or []
+
+    def delete_movie(self, movie_id: int, *, delete_files: bool = False) -> None:
+        q = urllib.parse.urlencode({"deleteFiles": str(delete_files).lower()})
+        _http_json(f"{self._base_url()}/api/v3/movie/{movie_id}?{q}", method="DELETE", headers=self._headers(), timeout=15.0)
+
+    def rescan_movie(self, movie_id: int) -> Any:
+        return _http_json(
+            f"{self._base_url()}/api/v3/command",
+            method="POST",
+            headers=self._headers(),
+            payload={"name": "RescanMovie", "movieId": movie_id},
+            timeout=15.0,
+        )
+
+
+class SonarrClient:
+    def __init__(self, resolver: DockerResolver, secrets: SecretLoader, container: str = "sonarr", port: int = 8989) -> None:
+        self.resolver = resolver
+        self.secrets = secrets
+        self.container = container
+        self.port = port
+
+    def _base_url(self) -> str:
+        return f"http://{self.resolver.get_ip(self.container)}:{self.port}"
+
+    def _headers(self) -> dict[str, str]:
+        key = self.secrets.sonarr_key()
+        if not key:
+            raise RuntimeError("Missing Sonarr API key")
+        return {"X-Api-Key": key}
+
+    def lookup(self, term: str) -> list[dict[str, Any]]:
+        q = urllib.parse.urlencode({"term": term})
+        return _http_json(f"{self._base_url()}/api/v3/series/lookup?{q}", headers=self._headers(), timeout=20.0) or []
+
+    def get_series_by_tvdb(self, tvdb_id: int) -> dict[str, Any] | None:
+        items = _http_json(
+            f"{self._base_url()}/api/v3/series?tvdbId={tvdb_id}",
+            headers=self._headers(),
+            timeout=15.0,
+        ) or []
+        return items[0] if items else None
+
+    def get_series(self, series_id: int) -> dict[str, Any]:
+        return _http_json(f"{self._base_url()}/api/v3/series/{series_id}", headers=self._headers(), timeout=15.0)
+
+    def add_unmonitored(
+        self,
+        lookup_item: dict[str, Any],
+        *,
+        root_folder: str = "/media/series",
+        quality_profile_id: int = 8,
+    ) -> dict[str, Any]:
+        payload = dict(lookup_item)
+        payload["monitored"] = False
+        payload["rootFolderPath"] = root_folder
+        payload["qualityProfileId"] = quality_profile_id
+        payload["addOptions"] = {
+            "monitor": "none",
+            "searchForMissingEpisodes": False,
+            "searchForCutoffUnmetEpisodes": False,
+        }
+        return _http_json(
+            f"{self._base_url()}/api/v3/series",
+            method="POST",
+            headers=self._headers(),
+            payload=payload,
+            timeout=20.0,
+        )
+
+    def get_releases(
+        self,
+        series_id: int,
+        *,
+        season_number: int | None = None,
+        episode_id: int | None = None,
+    ) -> list[dict[str, Any]]:
+        params: dict[str, Any] = {}
+        if episode_id is not None:
+            params["episodeId"] = episode_id
+        else:
+            params["seriesId"] = series_id
+            if season_number is not None:
+                params["seasonNumber"] = season_number
+        q = urllib.parse.urlencode(params)
+        return _http_json(f"{self._base_url()}/api/v3/release?{q}", headers=self._headers(), timeout=90.0) or []
+
+    def delete_series(self, series_id: int, *, delete_files: bool = False) -> None:
+        q = urllib.parse.urlencode({"deleteFiles": str(delete_files).lower()})
+        _http_json(f"{self._base_url()}/api/v3/series/{series_id}?{q}", method="DELETE", headers=self._headers(), timeout=15.0)
+
+    def rescan_series(self, series_id: int) -> Any:
+        return _http_json(
+            f"{self._base_url()}/api/v3/command",
+            method="POST",
+            headers=self._headers(),
+            payload={"name": "RescanSeries", "seriesId": series_id},
+            timeout=15.0,
+        )
+
+
+class JellyfinClient:
+    """Optional Jellyfin API client; gracefully skips when JELLYFIN_API_KEY is unset."""
+
+    def __init__(
+        self,
+        resolver: DockerResolver,
+        secrets: SecretLoader,
+        *,
+        container: str = "jellyfin",
+        port: int = 8096,
+        cache_ttl: int = 60,
+    ) -> None:
+        self.resolver = resolver
+        self.secrets = secrets
+        self.container = container
+        self.port = port
+        self.cache_ttl = cache_ttl
+        self._lock = threading.Lock()
+        self._items_cache: list[dict[str, Any]] = []
+        self._cache_expiry = 0.0
+
+    def is_configured(self) -> bool:
+        return bool(self.secrets.jellyfin_key())
+
+    def _base_url(self) -> str:
+        return f"http://{self.resolver.get_ip(self.container, ('traefik',))}:{self.port}"
+
+    def _headers(self) -> dict[str, str]:
+        return {"X-Emby-Token": self.secrets.jellyfin_key()}
+
+    def find_by_provider_id(self, media_type: str, provider: str, ext_id: str) -> dict[str, Any] | None:
+        if not self.is_configured():
+            return None
+        now = time.monotonic()
+        with self._lock:
+            if not self._items_cache or now >= self._cache_expiry:
+                raw = _http_json(
+                    f"{self._base_url()}/Items?IncludeItemTypes=Movie,Series&Recursive=true&Fields=ProviderIds,MediaSources",
+                    headers=self._headers(),
+                    timeout=30.0,
+                ) or {}
+                self._items_cache = list(raw.get("Items") or [])
+                self._cache_expiry = now + self.cache_ttl
+            items = list(self._items_cache)
+
+        want_type = "Movie" if media_type == "movie" else "Series"
+        want_id = str(ext_id)
+        for item in items:
+            if item.get("Type") != want_type:
+                continue
+            pids = item.get("ProviderIds") or {}
+            if str(pids.get(provider) or "") == want_id:
+                audio_langs: set[str] = set()
+                sub_langs: set[str] = set()
+                for ms in item.get("MediaSources") or []:
+                    for st in ms.get("MediaStreams") or []:
+                        lang = str(st.get("Language") or "").strip().lower()
+                        if not lang:
+                            continue
+                        if st.get("Type") == "Audio":
+                            audio_langs.add(lang)
+                        elif st.get("Type") == "Subtitle":
+                            sub_langs.add(lang)
+                return {
+                    "id": item.get("Id"),
+                    "name": item.get("Name"),
+                    "audio_languages": sorted(audio_langs),
+                    "subtitle_languages": sorted(sub_langs),
+                }
+        return None
+
+    def refresh_library(self) -> None:
+        if not self.is_configured():
+            return
+        _http_json(f"{self._base_url()}/Library/Refresh", method="POST", headers=self._headers(), timeout=15.0)
+
+
+class QBittorrentClient:
+    """Scoped qBittorrent WebAPI wrapper executing strictly against category='cinemistou-bot'."""
+
+    def __init__(self, container: str = "qbittorrent") -> None:
+        self.container = container
+
+    def _docker_curl(self, args: list[str], *, stdin_bytes: bytes | None = None, timeout: float = 30.0) -> bytes:
+        cmd = ["docker", "exec", "-i", self.container, "curl", "-fsS", *args]
+        proc = subprocess.run(cmd, input=stdin_bytes, capture_output=True, timeout=timeout, check=False)
+        if proc.returncode != 0:
+            err = proc.stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"qBittorrent API failed (exit {proc.returncode}): {err}")
+        return proc.stdout
+
+    def ensure_category(self, category: str = BOT_QBT_CATEGORY, savepath: str = BOT_QBT_SAVEPATH) -> None:
+        raw = self._docker_curl(["http://127.0.0.1:8080/api/v2/torrents/categories"])
+        cats = json.loads(raw.decode("utf-8") or "{}")
+        if category in cats:
+            return
+        self._docker_curl(
+            [
+                "-X",
+                "POST",
+                "--data-urlencode",
+                f"category={category}",
+                "--data-urlencode",
+                f"savePath={savepath}",
+                "http://127.0.0.1:8080/api/v2/torrents/createCategory",
+            ]
+        )
+
+    def add_torrent(
+        self,
+        *,
+        torrent_bytes: bytes | None = None,
+        magnet_url: str | None = None,
+        tag: str,
+        category: str = BOT_QBT_CATEGORY,
+        savepath: str = BOT_QBT_SAVEPATH,
+    ) -> None:
+        if not torrent_bytes and not magnet_url:
+            raise ValueError("Provide either torrent_bytes or magnet_url")
+        self.ensure_category(category, savepath)
+        args = [
+            "-X",
+            "POST",
+            "-F",
+            f"category={category}",
+            "-F",
+            f"savepath={savepath}",
+            "-F",
+            f"tags={tag}",
+        ]
+        if torrent_bytes:
+            args.extend(["-F", "torrents=@-;filename=request.torrent", "http://127.0.0.1:8080/api/v2/torrents/add"])
+            self._docker_curl(args, stdin_bytes=torrent_bytes)
+        else:
+            args.extend(["-F", f"urls={magnet_url}", "http://127.0.0.1:8080/api/v2/torrents/add"])
+            self._docker_curl(args)
+
+    def list_bot_torrents(self) -> list[dict[str, Any]]:
+        q = urllib.parse.urlencode({"category": BOT_QBT_CATEGORY})
+        raw = self._docker_curl([f"http://127.0.0.1:8080/api/v2/torrents/info?{q}"])
+        return json.loads(raw.decode("utf-8") or "[]")
+
+    def delete_dead_zero_byte_torrent(self, torrent_hash: str) -> None:
+        """Private-tracker H&R invariant: refuse deletion unless bot-owned AND 0 bytes downloaded."""
+        torrents = self.list_bot_torrents()
+        match = next((t for t in torrents if str(t.get("hash", "")).lower() == torrent_hash.lower()), None)
+        if not match:
+            raise RuntimeError(f"Refusing delete: torrent {torrent_hash} not in category {BOT_QBT_CATEGORY}")
+        if float(match.get("progress") or 0.0) > 0.0 or int(match.get("downloaded") or 0) > 0:
+            raise RuntimeError(
+                f"H&R protection: refusing to delete torrent {torrent_hash} with downloaded data"
+            )
+        self._docker_curl(
+            [
+                "-X",
+                "POST",
+                "--data-urlencode",
+                f"hashes={torrent_hash}",
+                "--data-urlencode",
+                "deleteFiles=true",
+                "http://127.0.0.1:8080/api/v2/torrents/delete",
+            ]
+        )
+
+
+class NtfyClient:
+    def __init__(self, resolver: DockerResolver, secrets: SecretLoader, container: str = "ntfy-ntfy-1", port: int = 80) -> None:
+        self.resolver = resolver
+        self.secrets = secrets
+        self.container = container
+        self.port = port
+
+    def _publish(self, payload: dict[str, Any]) -> bool:
+        try:
+            ip = self.resolver.get_ip(self.container, ("traefik",))
+            headers = {"Content-Type": "application/json"}
+            token = self.secrets.ntfy_token()
+            if token:
+                headers["Authorization"] = f"Bearer {token}"
+            body = dict(payload)
+            body.setdefault("topic", self.secrets.ntfy_topic())
+            _http_json(f"http://{ip}:{self.port}", method="POST", headers=headers, payload=body, timeout=10.0)
+            return True
+        except Exception:
+            return False
+
+    def notify_request(self, user_name: str, title: str, year: int | None, lang_label: str, size_gb: float, seeders: int) -> bool:
+        yr = f" ({year})" if year else ""
+        msg = f"Request: {user_name} -> {title}{yr} [{lang_label}] ({size_gb:.1f} GB, {seeders}s)"
+        return self._publish({"title": "Cinemistou Request", "message": msg})
+
+    def notify_ready(self, user_name: str, title: str, year: int | None, lang_label: str, elapsed: str) -> bool:
+        yr = f" ({year})" if year else ""
+        msg = f"Ready: {title}{yr} [{lang_label}] for {user_name} ({elapsed})"
+        return self._publish({"title": "Cinemistou Ready", "message": msg})
+
+    def notify_approval(self, title: str, user_name: str, summary: str, approve_url: str, deny_url: str) -> bool:
+        return self._publish(
+            {
+                "title": f"Approval: {title}",
+                "message": f"{user_name} requested {summary}",
+                "priority": 4,
+                "actions": [
+                    {"action": "http", "label": "Approve", "url": approve_url, "method": "POST", "clear": True},
+                    {"action": "http", "label": "Deny", "url": deny_url, "method": "POST", "clear": True},
+                ],
+            }
+        )
+
+    def notify_alert(self, title: str, message: str) -> bool:
+        return self._publish({"title": title, "message": message, "priority": 4})

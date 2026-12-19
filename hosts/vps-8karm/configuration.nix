@@ -14,6 +14,7 @@
     ../../modules/nixos/beszel-agent.nix
     ../../modules/nixos/beszel-hub.nix
     ../../modules/nixos/cinemistou
+    ../../modules/nixos/cinemistou-bot
     ../../modules/nixos/fish.nix
     ../../modules/nixos/docker.nix
     (import ../../modules/nixos/garage { traefikEnable = true; })
