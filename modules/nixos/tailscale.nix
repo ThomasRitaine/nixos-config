@@ -8,6 +8,7 @@
   tags ? [ "tag:server" ],
   # MagicDNS suffix. Must match dns.base_domain in headscale.nix (asserted there).
   tailnetDomain ? "internal",
+  operator ? null,
 }:
 {
   config,
@@ -44,14 +45,16 @@ in
     ]
     ++ lib.optionals (tags != [ ]) [
       "--advertise-tags=${lib.concatStringsSep "," tags}"
-    ];
+    ]
+    ++ lib.optional (operator != null) "--operator=${operator}";
 
     # Reapplied on every activation via `tailscale set`, so later changes take effect
     extraSetFlags = [
       "--advertise-exit-node"
       "--accept-routes"
       "--accept-dns=${if bypassHeadscaleDns then "false" else "true"}"
-    ];
+    ]
+    ++ lib.optional (operator != null) "--operator=${operator}";
 
     useRoutingFeatures = "both";
   };

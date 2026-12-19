@@ -15,7 +15,7 @@
     ../../modules/nixos/fish.nix
     ../../modules/nixos/docker.nix
     (import ../../modules/nixos/garage { traefikEnable = true; })
-    ../../modules/nixos/garage/cli-read-only.nix
+    ../../modules/nixos/garage/cli.nix
     ../../modules/nixos/headscale.nix
     (import ../../modules/nixos/restic {
       inherit config lib pkgs;
@@ -23,6 +23,7 @@
     })
     (import ../../modules/nixos/tailscale.nix {
       isHeadscaleServer = true;
+      operator = "thomas";
       tags = [
         "tag:server"
         "tag:exit"
@@ -30,6 +31,7 @@
     })
     ../../modules/nixos/tor.nix
     ../../modules/nixos/traefik
+    ./operator-access.nix
     ./users.nix
   ];
 

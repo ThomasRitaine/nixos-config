@@ -54,6 +54,10 @@ in
         mode = "file";
         path = "/etc/headscale/policy.hujson";
       };
+
+      # Allow members of the `headscale` group to run the CLI over /run/headscale/headscale.sock
+      # while /var/lib/headscale/* files remain 0600 (systemd UMask=0077).
+      unix_socket_permission = "0770";
     };
   };
 

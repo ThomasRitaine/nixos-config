@@ -7,11 +7,46 @@
 }:
 
 {
+  users.groups.restic = { };
+
   age.secrets = {
-    restic-s3-creds.file = ../../../secrets/servers/restic-s3-creds.age;
-    restic-s3-endpoint.file = ../../../secrets/servers/restic-s3-endpoint.age;
-    restic-password.file = ../../../secrets/servers/${config.networking.hostName}/restic-password.age;
+    restic-s3-creds = {
+      file = ../../../secrets/servers/restic-s3-creds.age;
+      group = "restic";
+      mode = "0440";
+    };
+    restic-s3-endpoint = {
+      file = ../../../secrets/servers/restic-s3-endpoint.age;
+      group = "restic";
+      mode = "0440";
+    };
+    restic-password = {
+      file = ../../../secrets/servers/${config.networking.hostName}/restic-password.age;
+      group = "restic";
+      mode = "0440";
+    };
   };
+
+  environment.systemPackages = [
+    (pkgs.writeShellScriptBin "restic-daily" ''
+      set -euo pipefail
+      set -a
+      source ${config.age.secrets.restic-s3-creds.path}
+      set +a
+
+      BASE_URL="$(${pkgs.coreutils}/bin/tr -d '[:space:]' < ${config.age.secrets.restic-s3-endpoint.path})"
+      export RESTIC_REPOSITORY="s3:''${BASE_URL}/${config.networking.hostName}"
+      export RESTIC_PASSWORD_FILE="${config.age.secrets.restic-password.path}"
+
+      if [[ "$(${pkgs.coreutils}/bin/id -u)" -eq 0 ]]; then
+        export RESTIC_CACHE_DIR="/var/cache/restic-backups-daily"
+      else
+        export RESTIC_CACHE_DIR="''${XDG_CACHE_HOME:-''${HOME:-/tmp}/.cache}/restic-backups-daily"
+      fi
+
+      exec ${pkgs.restic}/bin/restic "$@"
+    '')
+  ];
 
   services.prometheus.exporters.restic = {
     enable = true;
@@ -41,6 +76,7 @@
 
   services.restic.backups.daily = {
     initialize = true;
+    createWrapper = false;
 
     environmentFile = config.age.secrets.restic-s3-creds.path;
     passwordFile = config.age.secrets.restic-password.path;
