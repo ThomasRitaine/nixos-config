@@ -12,6 +12,7 @@
     ../../modules/nixos/antigravity
     ../../modules/nixos/beszel-agent.nix
     ../../modules/nixos/beszel-hub.nix
+    ../../modules/nixos/cinemistou
     ../../modules/nixos/fish.nix
     ../../modules/nixos/docker.nix
     (import ../../modules/nixos/garage { traefikEnable = true; })
@@ -36,6 +37,12 @@
   ];
 
   garageAutoCapacity = "1.2T";
+
+  # Netcup virtio-blk defaults to 8192 KB readahead (64x Linux's 128 KB default),
+  # causing 10-14x random-read amplification across qBittorrent, Garage, and DBs.
+  services.udev.extraRules = ''
+    ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="vda", ATTR{queue/read_ahead_kb}="256"
+  '';
 
   system.stateVersion = "24.05";
 
