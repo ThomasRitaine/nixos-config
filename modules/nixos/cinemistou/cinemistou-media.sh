@@ -31,8 +31,8 @@ Commands:
     Show last N lines (default 50, max 500) of <name>.log in cinemistou/.
   verify <series|movies> <name>
     Compare .mp4/.mkv/.srt counts, zero-byte files, and sizes between uploader and S3.
-  probe <series|movies> <relpath>
-    Run ffprobe on a file or 1 sample file per season under media-s3.
+  probe <series|movies|uploader> <relpath>
+    Run ffprobe on a file or 1 sample file per season under media-s3 or media-uploader.
   swap <series|movies> <name> [--delete-ext mkv|mp4] [--bwlimit 100-2500] [--dry-run]
     Throttled rsync (--inplace --remove-source-files, default 1800 kB/s) from uploader to S3.
     --delete-ext only deletes S3 originals that have a matching non-empty .mp4 in uploader.
@@ -217,12 +217,16 @@ probe_one() {
 cmd_probe() {
   local category="${1:-}"
   local rel="${2:-}"
-  validate_category "$category"
-  validate_relpath "$rel"
-  require_s3_mounted
-
   local target
-  target="$(resolve_under "$S3/$category" "$rel")"
+  if [[ "$category" == "uploader" ]]; then
+    validate_relpath "$rel"
+    target="$(resolve_under "$UPLOADER" "$rel")"
+  else
+    validate_category "$category"
+    validate_relpath "$rel"
+    require_s3_mounted
+    target="$(resolve_under "$S3/$category" "$rel")"
+  fi
   [[ -e "$target" ]] || die "Not found: $target"
 
   if [[ -f "$target" ]]; then
@@ -414,10 +418,22 @@ cmd_encode() {
     fi
 
     local v_codec="" a_eng="" a_fre="" a_any=0 s_eng="" s_eng_codec="" s_fre="" s_fre_codec=""
-    local idx ctype cname clang
-    while IFS=, read -r idx ctype cname clang; do
+    local line kv idx ctype cname clang
+    local kvs=()
+    while IFS= read -r line; do
+      idx="" ctype="" cname="" clang=""
+      IFS='|' read -r -a kvs <<< "$line"
+      for kv in "${kvs[@]}"; do
+        case "$kv" in
+          index=*) idx="${kv#index=}" ;;
+          codec_name=*) cname="${kv#codec_name=}" ;;
+          codec_type=*) ctype="${kv#codec_type=}" ;;
+          tag:language=*) clang="${kv#tag:language=}" ;;
+        esac
+      done
       cname="${cname,,}"
       clang="${clang,,}"
+      [[ -n "$idx" ]] || continue
       case "$ctype" in
         video)
           if [[ -z "$v_codec" ]]; then
@@ -444,7 +460,11 @@ cmd_encode() {
           fi
           ;;
       esac
-    done < <(ffprobe -v error -show_entries stream=index,codec_type,codec_name:stream_tags=language -of csv=p=0 -- "$f")
+    done < <(ffprobe -v error -show_entries stream=index,codec_name,codec_type:stream_tags=language -of compact=p=0:nk=0 -- "$f")
+
+    if [[ -z "$v_codec" ]]; then
+      die "ffprobe found no video stream in $f"
+    fi
 
     local args=(-nostdin -y -hide_banner -loglevel warning -threads "$cpus" -i "$f" -map 0:v:0)
     local mapped_audio=0

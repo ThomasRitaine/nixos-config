@@ -43,6 +43,9 @@
   services.udev.extraRules = ''
     ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="vda", ATTR{queue/read_ahead_kb}="256"
   '';
+  systemd.tmpfiles.rules = [
+    "w /sys/block/vda/queue/read_ahead_kb - - - - 256"
+  ];
 
   system.stateVersion = "24.05";
 
