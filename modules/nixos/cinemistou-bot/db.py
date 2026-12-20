@@ -50,6 +50,28 @@ def _utc_year_month(ts: int) -> str:
     return datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc).strftime("%Y-%m")
 
 
+def _utc_day(ts: int) -> str:
+    return datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc).strftime("%Y-%m-%d")
+
+
+_ONBOARDING_COLUMNS = frozenset(
+    {
+        "state",
+        "pending_email",
+        "matched_jf_id",
+        "matched_jf_name",
+        "needs_jfa_update",
+        "otp_hash",
+        "otp_expires_at",
+        "otp_attempts",
+        "resend_count",
+        "last_otp_sent_at",
+        "reply_count_24h",
+        "window_start_ts",
+    }
+)
+
+
 def sha256_hex(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
@@ -172,6 +194,29 @@ class StateDB:
                     error TEXT
                 );
 
+                CREATE TABLE IF NOT EXISTS onboarding_sessions (
+                    user_id TEXT PRIMARY KEY,
+                    state TEXT NOT NULL,
+                    pending_email TEXT,
+                    matched_jf_id TEXT,
+                    matched_jf_name TEXT,
+                    needs_jfa_update INTEGER NOT NULL DEFAULT 0,
+                    otp_hash TEXT,
+                    otp_expires_at INTEGER,
+                    otp_attempts INTEGER NOT NULL DEFAULT 0,
+                    resend_count INTEGER NOT NULL DEFAULT 0,
+                    last_otp_sent_at INTEGER,
+                    reply_count_24h INTEGER NOT NULL DEFAULT 0,
+                    window_start_ts INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS onboarding_daily_stats (
+                    day_utc TEXT PRIMARY KEY,
+                    new_senders_count INTEGER NOT NULL DEFAULT 0,
+                    flood_alert_sent INTEGER NOT NULL DEFAULT 0
+                );
+
                 CREATE TABLE IF NOT EXISTS audit_log (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     ts INTEGER NOT NULL,
@@ -186,6 +231,15 @@ class StateDB:
                 CREATE INDEX IF NOT EXISTS idx_outbox_pending ON outbound_notifications(sent_at, id);
                 """
             )
+            # In-place migration for existing DBs created before onboarding columns existed.
+            cols = {
+                str(r["name"])
+                for r in self.conn.execute("PRAGMA table_info(users)").fetchall()
+            }
+            if "jellyfin_user_id" not in cols:
+                self.conn.execute("ALTER TABLE users ADD COLUMN jellyfin_user_id TEXT")
+            if "email" not in cols:
+                self.conn.execute("ALTER TABLE users ADD COLUMN email TEXT")
 
     def audit(self, actor: str, action: str, details: dict[str, Any] | None = None) -> None:
         now = int(time.time())
@@ -197,20 +251,34 @@ class StateDB:
 
     # --- Users ---
 
-    def add_user(self, user_id: str, name: str, channel: str = "wa") -> dict[str, Any]:
+    def add_user(
+        self,
+        user_id: str,
+        name: str,
+        channel: str = "wa",
+        *,
+        jellyfin_user_id: str | None = None,
+        email: str | None = None,
+    ) -> dict[str, Any]:
         uid = normalize_phone_id(user_id)
         now = int(time.time())
+        clean_email = email.strip().lower() if email else None
+        clean_jf_id = jellyfin_user_id.strip() if jellyfin_user_id else None
         with self._lock:
             self.conn.execute(
                 """
-                INSERT INTO users (user_id, channel, name, created_at)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(user_id) DO UPDATE SET channel=excluded.channel, name=excluded.name
+                INSERT INTO users (user_id, channel, name, created_at, jellyfin_user_id, email)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    channel = excluded.channel,
+                    name = excluded.name,
+                    jellyfin_user_id = COALESCE(excluded.jellyfin_user_id, users.jellyfin_user_id),
+                    email = COALESCE(excluded.email, users.email)
                 """,
-                (uid, channel, name, now),
+                (uid, channel, name, now, clean_jf_id, clean_email),
             )
             row = self.conn.execute(
-                "SELECT user_id, channel, name, created_at FROM users WHERE user_id = ?",
+                "SELECT user_id, channel, name, created_at, jellyfin_user_id, email FROM users WHERE user_id = ?",
                 (uid,),
             ).fetchone()
         return dict(row)
@@ -224,7 +292,7 @@ class StateDB:
     def list_users(self) -> list[dict[str, Any]]:
         with self._lock:
             rows = self.conn.execute(
-                "SELECT user_id, channel, name, created_at FROM users ORDER BY created_at, user_id"
+                "SELECT user_id, channel, name, created_at, jellyfin_user_id, email FROM users ORDER BY created_at, user_id"
             ).fetchall()
         return [dict(r) for r in rows]
 
@@ -232,8 +300,19 @@ class StateDB:
         uid = normalize_phone_id(user_id)
         with self._lock:
             row = self.conn.execute(
-                "SELECT user_id, channel, name, created_at FROM users WHERE user_id = ?",
+                "SELECT user_id, channel, name, created_at, jellyfin_user_id, email FROM users WHERE user_id = ?",
                 (uid,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def get_user_by_jellyfin_id(self, jellyfin_user_id: str) -> dict[str, Any] | None:
+        jf_id = (jellyfin_user_id or "").strip()
+        if not jf_id:
+            return None
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT user_id, channel, name, created_at, jellyfin_user_id, email FROM users WHERE jellyfin_user_id = ? LIMIT 1",
+                (jf_id,),
             ).fetchone()
         return dict(row) if row else None
 
@@ -630,8 +709,6 @@ class StateDB:
         if not self.mark_wamid_seen(wamid):
             return {"duplicate": True, "allowed": False}
         user = self.get_user(uid)
-        if not user:
-            return {"duplicate": False, "allowed": False, "user": None}
         with self._lock:
             self.conn.execute("BEGIN IMMEDIATE")
             try:
@@ -672,6 +749,13 @@ class StateDB:
                     (uid,),
                 ).fetchone()
                 self.conn.execute("COMMIT")
+                if not user:
+                    return {
+                        "duplicate": False,
+                        "allowed": False,
+                        "user": None,
+                        "session": dict(saved),
+                    }
                 return {
                     "duplicate": False,
                     "allowed": True,
@@ -933,6 +1017,156 @@ class StateDB:
                 "UPDATE chat_sessions SET nudge_sent_for_window_ts = ? WHERE user_id = ?",
                 (int(window_ts), uid),
             )
+
+    # --- Self-service Onboarding ---
+
+    def get_onboarding_session(self, user_id: str) -> dict[str, Any] | None:
+        uid = normalize_phone_id(user_id)
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT * FROM onboarding_sessions WHERE user_id = ?",
+                (uid,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def upsert_onboarding_session(
+        self,
+        user_id: str,
+        *,
+        now: int | None = None,
+        **fields: Any,
+    ) -> dict[str, Any]:
+        uid = normalize_phone_id(user_id)
+        ts = int(time.time()) if now is None else now
+        unknown = set(fields.keys()) - _ONBOARDING_COLUMNS
+        if unknown:
+            raise ValueError(f"Unknown onboarding_sessions column(s): {sorted(unknown)}")
+        with self._lock:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                existing = self.conn.execute(
+                    "SELECT user_id FROM onboarding_sessions WHERE user_id = ?",
+                    (uid,),
+                ).fetchone()
+                if existing is None:
+                    data: dict[str, Any] = {
+                        "user_id": uid,
+                        "state": "awaiting_email",
+                        "window_start_ts": ts,
+                        "updated_at": ts,
+                    }
+                    data.update(fields)
+                    cols = list(data.keys())
+                    placeholders = ",".join("?" for _ in cols)
+                    self.conn.execute(
+                        f"INSERT INTO onboarding_sessions ({', '.join(cols)}) VALUES ({placeholders})",
+                        [data[c] for c in cols],
+                    )
+                else:
+                    updates = dict(fields)
+                    updates["updated_at"] = ts
+                    assigns = ", ".join(f"{c} = ?" for c in updates.keys())
+                    self.conn.execute(
+                        f"UPDATE onboarding_sessions SET {assigns} WHERE user_id = ?",
+                        [*updates.values(), uid],
+                    )
+                saved = self.conn.execute(
+                    "SELECT * FROM onboarding_sessions WHERE user_id = ?",
+                    (uid,),
+                ).fetchone()
+                self.conn.execute("COMMIT")
+                return dict(saved)
+            except Exception:
+                self.conn.execute("ROLLBACK")
+                raise
+
+    def delete_onboarding_session(self, user_id: str) -> None:
+        uid = normalize_phone_id(user_id)
+        with self._lock:
+            self.conn.execute("DELETE FROM onboarding_sessions WHERE user_id = ?", (uid,))
+
+    def check_and_bump_onboarding_rate_limit(
+        self,
+        user_id: str,
+        *,
+        max_replies_24h: int = 8,
+        max_new_senders_day: int = 25,
+        now: int | None = None,
+    ) -> dict[str, Any]:
+        uid = normalize_phone_id(user_id)
+        ts = int(time.time()) if now is None else now
+        day = _utc_day(ts)
+        with self._lock:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self.conn.execute(
+                    "SELECT reply_count_24h, window_start_ts FROM onboarding_sessions WHERE user_id = ?",
+                    (uid,),
+                ).fetchone()
+                if row is None:
+                    stats = self.conn.execute(
+                        "SELECT new_senders_count, flood_alert_sent FROM onboarding_daily_stats WHERE day_utc = ?",
+                        (day,),
+                    ).fetchone()
+                    if stats is None:
+                        cur_new = 0
+                        prev_alert = 0
+                        self.conn.execute(
+                            "INSERT INTO onboarding_daily_stats (day_utc, new_senders_count, flood_alert_sent) VALUES (?, 0, 0)",
+                            (day,),
+                        )
+                    else:
+                        cur_new = int(stats["new_senders_count"])
+                        prev_alert = int(stats["flood_alert_sent"])
+
+                    if cur_new >= max_new_senders_day:
+                        self.conn.execute(
+                            "UPDATE onboarding_daily_stats SET flood_alert_sent = 1 WHERE day_utc = ?",
+                            (day,),
+                        )
+                        self.conn.execute("COMMIT")
+                        return {
+                            "allowed": False,
+                            "reason": "daily_new_sender_cap",
+                            "notify_flood": (prev_alert == 0),
+                        }
+
+                    self.conn.execute(
+                        "UPDATE onboarding_daily_stats SET new_senders_count = ? WHERE day_utc = ?",
+                        (cur_new + 1, day),
+                    )
+                    self.conn.execute(
+                        """
+                        INSERT INTO onboarding_sessions (
+                            user_id, state, reply_count_24h, window_start_ts, updated_at
+                        ) VALUES (?, 'new', 1, ?, ?)
+                        """,
+                        (uid, ts, ts),
+                    )
+                    self.conn.execute("COMMIT")
+                    return {"allowed": True, "reason": "ok", "notify_flood": False}
+
+                win_start = int(row["window_start_ts"] or 0)
+                cnt = int(row["reply_count_24h"] or 0)
+                if (ts - win_start) >= 86400:
+                    win_start = ts
+                    cnt = 0
+                if cnt >= max_replies_24h:
+                    self.conn.execute("COMMIT")
+                    return {"allowed": False, "reason": "sender_24h_cap", "notify_flood": False}
+                self.conn.execute(
+                    """
+                    UPDATE onboarding_sessions
+                    SET reply_count_24h = ?, window_start_ts = ?, updated_at = ?
+                    WHERE user_id = ?
+                    """,
+                    (cnt + 1, win_start, ts, uid),
+                )
+                self.conn.execute("COMMIT")
+                return {"allowed": True, "reason": "ok", "notify_flood": False}
+            except Exception:
+                self.conn.execute("ROLLBACK")
+                raise
 
     @staticmethod
     def _decode_request(row: sqlite3.Row) -> dict[str, Any]:

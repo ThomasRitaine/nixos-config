@@ -348,6 +348,30 @@ class GatewayState:
     def handle_inbound_async(self, msg: InboundMessage, session: dict[str, Any]) -> None:
         self.executor.submit(self._process_message, msg, session)
 
+    def handle_onboarding_async(self, msg: InboundMessage) -> None:
+        self.executor.submit(self._process_onboarding, msg)
+
+    def _process_onboarding(self, msg: InboundMessage) -> None:
+        lock = self._get_user_lock(msg.sender_id)
+        with lock:
+            try:
+                res = self.rpc_fn(
+                    "onboarding_step",
+                    {"user_id": msg.sender_id, "text": msg.text},
+                ) or {}
+            except Exception as exc:
+                sys.stderr.write(f"[gateway] onboarding_step RPC error for {msg.sender_id}: {exc}\n")
+                return
+            reply = str(res.get("reply") or "").strip()
+            if not reply:
+                return
+            try:
+                self.adapter.send_text(msg.sender_id, reply)
+            except (BillingGuardrailError, MetaApiError) as exc:
+                sys.stderr.write(f"[gateway] onboarding outbound blocked/failed for {msg.sender_id}: {exc}\n")
+            except Exception as exc:
+                sys.stderr.write(f"[gateway] onboarding outbound error for {msg.sender_id}: {exc}\n")
+
     def _process_message(self, msg: InboundMessage, session: dict[str, Any]) -> None:
         lock = self._get_user_lock(msg.sender_id)
         with lock:
@@ -548,7 +572,10 @@ def _make_handler(state: GatewayState) -> type[BaseHTTPRequestHandler]:
                 except Exception as exc:
                     sys.stderr.write(f"[gateway] inbound_message RPC error: {exc}\n")
                     continue
-                if gate.get("duplicate") or not gate.get("allowed"):
+                if gate.get("duplicate"):
+                    continue
+                if not gate.get("allowed"):
+                    state.handle_onboarding_async(msg)
                     continue
                 state.handle_inbound_async(msg, gate.get("session") or {})
 

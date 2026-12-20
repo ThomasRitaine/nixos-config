@@ -3,28 +3,35 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 import os
+import re
+import secrets
 import shutil
 import signal
 import socketserver
 import sys
 import threading
+import time
 import traceback
+import unicodedata
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from clients import (
     DockerResolver,
     JellyfinClient,
+    JfaGoClient,
     NtfyClient,
     ProwlarrClient,
     QBittorrentClient,
     RadarrClient,
     SecretLoader,
+    SmtpOtpSender,
     SonarrClient,
 )
-from db import StateDB
+from db import StateDB, normalize_phone_id, sha256_hex
 from scorer import (
     VALID_REQUESTED_LANGS,
     normalize_lang,
@@ -36,6 +43,70 @@ from scorer import (
 DEFAULT_SOCK_PATH = "/run/cinemistou-req/reqd.sock"
 MIN_FREE_DISK_GB = 30.0
 DOWNLOAD_CHECK_PATH = "/home/app-manager/applications/cinemistou/qbittorrent-downloads"
+OTP_TTL_SEC = 15 * 60
+OTP_MAX_ATTEMPTS = 5
+OTP_MAX_RESENDS = 2
+OTP_RESEND_COOLDOWN_SEC = 60
+
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+_OTP_RE = re.compile(r"(?<!\d)(\d[\s-]?){5}\d(?!\d)")
+_WS_NORM_RE = re.compile(r"\s+")
+
+
+def extract_email(text: str) -> str | None:
+    m = _EMAIL_RE.search(text or "")
+    if not m:
+        return None
+    return m.group(0).strip(".").lower()
+
+
+def extract_otp_code(text: str) -> str | None:
+    m = _OTP_RE.search(text or "")
+    if not m:
+        return None
+    digits = re.sub(r"\D", "", m.group(0))
+    return digits if len(digits) == 6 else None
+
+
+def mask_email(email: str) -> str:
+    addr = (email or "").strip().lower()
+    if "@" not in addr:
+        return "***"
+    local, domain = addr.split("@", 1)
+    if not local:
+        return f"***@{domain}"
+    return f"{local[0]}***@{domain}"
+
+
+def _norm_user_text(raw: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", raw or "")
+    ascii_ish = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return _WS_NORM_RE.sub(" ", ascii_ish.lower()).strip()
+
+
+def match_jfa_users(query: str, users: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Match an enabled jfa-go user by accent-insensitive exact name/label, then tokens/prefix."""
+    q = _norm_user_text(query)
+    if len(q) < 2:
+        return []
+    enabled = [u for u in users if not u.get("disabled")]
+    exact = [
+        u
+        for u in enabled
+        if _norm_user_text(str(u.get("name") or "")) == q
+        or (u.get("label") and _norm_user_text(str(u.get("label") or "")) == q)
+    ]
+    if exact:
+        return exact
+    q_tokens = set(q.split())
+    partial: list[dict[str, Any]] = []
+    for u in enabled:
+        hay_name = _norm_user_text(str(u.get("name") or ""))
+        hay_label = _norm_user_text(str(u.get("label") or ""))
+        hay_tokens = set(hay_name.split()) | set(hay_label.split())
+        if q_tokens.issubset(hay_tokens) or hay_name.startswith(q) or (hay_label and hay_label.startswith(q)):
+            partial.append(u)
+    return partial
 
 
 def _free_disk_gb(path: str = DOWNLOAD_CHECK_PATH) -> float:
@@ -103,7 +174,15 @@ def _normalize_lookup_series(item: dict[str, Any]) -> dict[str, Any]:
 
 
 class ReqService:
-    def __init__(self, db: StateDB | None = None) -> None:
+    def __init__(
+        self,
+        db: StateDB | None = None,
+        *,
+        jfa: JfaGoClient | None = None,
+        mailer: SmtpOtpSender | None = None,
+        ntfy: NtfyClient | None = None,
+        now_fn: Callable[[], int] = lambda: int(time.time()),
+    ) -> None:
         self.db = db or StateDB()
         self.secrets = SecretLoader()
         self.resolver = DockerResolver()
@@ -112,7 +191,10 @@ class ReqService:
         self.sonarr = SonarrClient(self.resolver, self.secrets)
         self.jellyfin = JellyfinClient(self.resolver, self.secrets)
         self.qbt = QBittorrentClient()
-        self.ntfy = NtfyClient(self.resolver, self.secrets)
+        self.ntfy = ntfy or NtfyClient(self.resolver, self.secrets)
+        self.jfa = jfa or JfaGoClient(self.resolver, self.secrets)
+        self.mailer = mailer or SmtpOtpSender(self.secrets)
+        self.now_fn = now_fn
 
     def handle(self, method: str, params: dict[str, Any]) -> Any:
         dispatch = {
@@ -128,6 +210,7 @@ class ReqService:
             "users_add": self._users_add,
             "users_remove": self._users_remove,
             "inbound_message": self._inbound_message,
+            "onboarding_step": self._onboarding_step,
             "session_get": self._session_get,
             "session_update": self._session_update,
             "session_reset": self._session_reset,
@@ -669,6 +752,358 @@ class ReqService:
         title = str(params.get("title") or "Cinemistou Alert")[:120]
         message = str(params.get("message") or "")[:1000]
         return {"sent": self.ntfy.notify_alert(title, message)}
+
+    def _onboarding_step(self, params: dict[str, Any]) -> dict[str, Any]:
+        uid = normalize_phone_id(str(params.get("user_id") or ""))
+        text = str(params.get("text") or "").strip()
+        if not uid:
+            raise ValueError("user_id is required")
+        now = self.now_fn()
+
+        if self.db.get_user(uid):
+            return {"reply": None, "verified": True}
+
+        rl = self.db.check_and_bump_onboarding_rate_limit(uid, now=now)
+        if rl.get("notify_flood"):
+            self.ntfy.notify_alert(
+                "Cinemistou Onboarding Flood",
+                "Daily new unverified WhatsApp sender cap reached (25/day). Further new senders dropped.",
+            )
+        if not rl.get("allowed"):
+            return {"reply": None, "verified": False}
+
+        sess = self.db.get_onboarding_session(uid)
+        low = text.lower()
+        if low in ("recommencer", "reset", "annuler"):
+            self.db.upsert_onboarding_session(
+                uid,
+                now=now,
+                state="awaiting_email",
+                pending_email=None,
+                matched_jf_id=None,
+                matched_jf_name=None,
+                needs_jfa_update=0,
+                otp_hash=None,
+                otp_expires_at=None,
+                otp_attempts=0,
+                resend_count=0,
+                last_otp_sent_at=None,
+            )
+            return {
+                "verified": False,
+                "reply": "D'accord, on recommence ! Quelle est ton adresse e-mail Cinemistou ?",
+            }
+
+        state = str((sess or {}).get("state") or "new")
+        if sess is None or state == "new":
+            self.db.upsert_onboarding_session(uid, now=now, state="awaiting_email")
+            return {
+                "verified": False,
+                "reply": (
+                    "Salut ! Pour utiliser le bot Cinemistou, je dois d'abord vérifier ton compte.\n"
+                    "Quelle est ton adresse e-mail ?"
+                ),
+            }
+
+        if state == "awaiting_email":
+            email = extract_email(text)
+            if not email:
+                return {
+                    "verified": False,
+                    "reply": "Je n'ai pas reconnu d'adresse e-mail valide. Envoie-moi simplement ton adresse e-mail (ex : prenom@exemple.com).",
+                }
+            try:
+                users = self.jfa.list_users()
+            except Exception as exc:
+                print(f"onboarding jfa list_users error: {exc}", file=sys.stderr)
+                return {
+                    "verified": False,
+                    "reply": "Désolé, je n'arrive pas à contacter Cinemistou pour le moment. Réessaie dans quelques minutes.",
+                }
+            match = next(
+                (u for u in users if not u.get("disabled") and str(u.get("email") or "").lower() == email),
+                None,
+            )
+            if match:
+                if match.get("admin"):
+                    return {
+                        "verified": False,
+                        "reply": "Pour un compte administrateur, demande à Thomas de lier ton numéro directement.",
+                    }
+                if self.db.get_user_by_jellyfin_id(str(match["id"])):
+                    return {
+                        "verified": False,
+                        "reply": "Ce compte Cinemistou est déjà lié à un autre numéro WhatsApp. Vois directement avec Thomas si tu as changé de numéro.",
+                    }
+                code = f"{secrets.randbelow(1_000_000):06d}"
+                try:
+                    self.mailer.send_otp(email, code, str(match["name"]))
+                except Exception as exc:
+                    print(f"onboarding smtp error: {exc}", file=sys.stderr)
+                    self.ntfy.notify_alert("Cinemistou SMTP OTP Failed", f"{match['name']} ({email}): {exc}")
+                    return {
+                        "verified": False,
+                        "reply": "Désolé, je n'arrive pas à envoyer l'e-mail de vérification pour le moment. Thomas a été prévenu.",
+                    }
+                self.db.upsert_onboarding_session(
+                    uid,
+                    now=now,
+                    state="awaiting_otp",
+                    pending_email=email,
+                    matched_jf_id=str(match["id"]),
+                    matched_jf_name=str(match["name"]),
+                    needs_jfa_update=0,
+                    otp_hash=sha256_hex(code),
+                    otp_expires_at=now + OTP_TTL_SEC,
+                    otp_attempts=0,
+                    resend_count=0,
+                    last_otp_sent_at=now,
+                )
+                return {
+                    "verified": False,
+                    "reply": (
+                        f"J'ai trouvé ton compte Cinemistou (*{match['name']}*). "
+                        f"Je viens d'envoyer un code à 6 chiffres à {email}. "
+                        "Envoie-moi ce code ici pour confirmer !"
+                    ),
+                }
+
+            self.db.upsert_onboarding_session(
+                uid,
+                now=now,
+                state="awaiting_username",
+                pending_email=email,
+                matched_jf_id=None,
+                matched_jf_name=None,
+                needs_jfa_update=0,
+            )
+            return {
+                "verified": False,
+                "reply": (
+                    "Je n'ai pas trouvé cette adresse e-mail sur Cinemistou (les anciens comptes n'avaient pas d'e-mail).\n"
+                    "Quel est ton identifiant (ou prénom/nom) sur Cinemistou ?"
+                ),
+            }
+
+        if state == "awaiting_username":
+            pending_email = str(sess.get("pending_email") or "").strip().lower()
+            if not pending_email:
+                self.db.upsert_onboarding_session(uid, now=now, state="awaiting_email")
+                return {
+                    "verified": False,
+                    "reply": "Quelle est ton adresse e-mail ?",
+                }
+            try:
+                users = self.jfa.list_users()
+            except Exception as exc:
+                print(f"onboarding jfa list_users error: {exc}", file=sys.stderr)
+                return {
+                    "verified": False,
+                    "reply": "Désolé, je n'arrive pas à contacter Cinemistou pour le moment. Réessaie dans quelques minutes.",
+                }
+            matches = match_jfa_users(text, users)
+            if len(matches) == 0:
+                return {
+                    "verified": False,
+                    "reply": (
+                        "Je n'ai pas trouvé ce compte sur Cinemistou. "
+                        "Vérifie ton identifiant exact (ou envoie « recommencer » pour essayer une autre adresse e-mail)."
+                    ),
+                }
+            if len(matches) > 1:
+                return {
+                    "verified": False,
+                    "reply": "Plusieurs comptes correspondent. Peux-tu indiquer ton identifiant Cinemistou exact ?",
+                }
+
+            match = matches[0]
+            if match.get("admin"):
+                return {
+                    "verified": False,
+                    "reply": "Pour un compte administrateur, demande à Thomas de lier ton numéro directement.",
+                }
+            if self.db.get_user_by_jellyfin_id(str(match["id"])):
+                return {
+                    "verified": False,
+                    "reply": "Ce compte Cinemistou est déjà lié à un autre numéro WhatsApp. Vois directement avec Thomas si tu as changé de numéro.",
+                }
+            existing_email = str(match.get("email") or "").strip().lower()
+            if existing_email and existing_email != pending_email:
+                self.db.upsert_onboarding_session(
+                    uid,
+                    now=now,
+                    state="awaiting_email",
+                    pending_email=None,
+                    matched_jf_id=None,
+                    matched_jf_name=None,
+                    needs_jfa_update=0,
+                )
+                return {
+                    "verified": False,
+                    "reply": (
+                        f"Ce compte a déjà une adresse e-mail enregistrée ({mask_email(existing_email)}). "
+                        "Réponds avec cette adresse e-mail, ou vois avec Thomas si tu souhaites la changer."
+                    ),
+                }
+
+            needs_upd = 0 if existing_email == pending_email else 1
+            code = f"{secrets.randbelow(1_000_000):06d}"
+            try:
+                self.mailer.send_otp(pending_email, code, str(match["name"]))
+            except Exception as exc:
+                print(f"onboarding smtp error: {exc}", file=sys.stderr)
+                self.ntfy.notify_alert("Cinemistou SMTP OTP Failed", f"{match['name']} ({pending_email}): {exc}")
+                return {
+                    "verified": False,
+                    "reply": "Désolé, je n'arrive pas à envoyer l'e-mail de vérification pour le moment. Thomas a été prévenu.",
+                }
+            self.db.upsert_onboarding_session(
+                uid,
+                now=now,
+                state="awaiting_otp",
+                matched_jf_id=str(match["id"]),
+                matched_jf_name=str(match["name"]),
+                needs_jfa_update=needs_upd,
+                otp_hash=sha256_hex(code),
+                otp_expires_at=now + OTP_TTL_SEC,
+                otp_attempts=0,
+                resend_count=0,
+                last_otp_sent_at=now,
+            )
+            return {
+                "verified": False,
+                "reply": (
+                    f"J'ai trouvé ton compte Cinemistou (*{match['name']}*). "
+                    f"Je viens d'envoyer un code à 6 chiffres à {pending_email}. "
+                    "Envoie-moi ce code ici pour confirmer et associer ton e-mail !"
+                ),
+            }
+
+        if state == "awaiting_otp":
+            pending_email = str(sess.get("pending_email") or "").strip().lower()
+            jf_id = str(sess.get("matched_jf_id") or "").strip()
+            jf_name = str(sess.get("matched_jf_name") or "").strip()
+            needs_upd = bool(sess.get("needs_jfa_update"))
+
+            if low in ("renvoyer", "resend"):
+                resends = int(sess.get("resend_count") or 0)
+                last_sent = int(sess.get("last_otp_sent_at") or 0)
+                if resends >= OTP_MAX_RESENDS:
+                    return {
+                        "verified": False,
+                        "reply": "Tu as atteint la limite de renvois de code. Envoie « recommencer » pour repartir de zéro.",
+                    }
+                if (now - last_sent) < OTP_RESEND_COOLDOWN_SEC:
+                    wait_sec = OTP_RESEND_COOLDOWN_SEC - (now - last_sent)
+                    return {
+                        "verified": False,
+                        "reply": f"Patiente encore {wait_sec}s avant de demander un nouveau code.",
+                    }
+                code = f"{secrets.randbelow(1_000_000):06d}"
+                try:
+                    self.mailer.send_otp(pending_email, code, jf_name)
+                except Exception as exc:
+                    print(f"onboarding smtp resend error: {exc}", file=sys.stderr)
+                    self.ntfy.notify_alert("Cinemistou SMTP OTP Failed", f"{jf_name} ({pending_email}): {exc}")
+                    return {
+                        "verified": False,
+                        "reply": "Désolé, impossible de renvoyer l'e-mail pour le moment. Thomas a été prévenu.",
+                    }
+                self.db.upsert_onboarding_session(
+                    uid,
+                    now=now,
+                    otp_hash=sha256_hex(code),
+                    otp_expires_at=now + OTP_TTL_SEC,
+                    otp_attempts=0,
+                    resend_count=resends + 1,
+                    last_otp_sent_at=now,
+                )
+                return {
+                    "verified": False,
+                    "reply": f"Nouveau code envoyé à {pending_email} ! Envoie-le ici (valable 15 min).",
+                }
+
+            code = extract_otp_code(text)
+            if not code:
+                return {
+                    "verified": False,
+                    "reply": "Envoie-moi le code à 6 chiffres reçu par e-mail (ou « renvoyer » / « recommencer »).",
+                }
+            if now > int(sess.get("otp_expires_at") or 0):
+                return {
+                    "verified": False,
+                    "reply": "Ce code a expiré. Envoie « renvoyer » pour en recevoir un nouveau.",
+                }
+            expected_hash = str(sess.get("otp_hash") or "")
+            if not expected_hash or not hmac.compare_digest(sha256_hex(code), expected_hash):
+                attempts = int(sess.get("otp_attempts") or 0) + 1
+                if attempts >= OTP_MAX_ATTEMPTS:
+                    self.db.delete_onboarding_session(uid)
+                    return {
+                        "verified": False,
+                        "reply": "Trop d'essais incorrects. Renvoie un message pour recommencer.",
+                    }
+                self.db.upsert_onboarding_session(uid, now=now, otp_attempts=attempts)
+                rem = OTP_MAX_ATTEMPTS - attempts
+                return {
+                    "verified": False,
+                    "reply": f"Code incorrect. Il te reste {rem} essai{'s' if rem > 1 else ''}.",
+                }
+
+            # Guard against concurrent link of the same Jellyfin account.
+            if self.db.get_user_by_jellyfin_id(jf_id):
+                self.db.delete_onboarding_session(uid)
+                return {
+                    "verified": False,
+                    "reply": "Ce compte Cinemistou vient déjà d'être lié à un autre numéro WhatsApp. Vois avec Thomas si besoin.",
+                }
+
+            synced = False
+            if needs_upd:
+                try:
+                    synced = bool(self.jfa.set_user_email(jf_id, pending_email))
+                except Exception as exc:
+                    print(f"onboarding jfa set_user_email error: {exc}", file=sys.stderr)
+                    synced = False
+                if not synced:
+                    self.ntfy.notify_alert(
+                        "Cinemistou jfa-go Email Sync Failed",
+                        f"{jf_name} ({pending_email}): email sync failed after OTP verification.",
+                    )
+
+            self.db.add_user(uid, jf_name, channel="wa", jellyfin_user_id=jf_id, email=pending_email)
+            self.db.delete_onboarding_session(uid)
+            self.db.audit(
+                "onboarding",
+                "user_verified",
+                {
+                    "user_id": uid,
+                    "jf_id": jf_id,
+                    "jf_name": jf_name,
+                    "email": pending_email,
+                    "jfa_synced": synced,
+                },
+            )
+            suffix = " [jfa-go synced]" if synced else ""
+            self.ntfy._publish(
+                {
+                    "title": "Cinemistou New User",
+                    "message": f"Linked: {jf_name} ({pending_email}, {uid}){suffix}",
+                }
+            )
+            return {
+                "verified": True,
+                "reply": (
+                    f"C'est bon *{jf_name}*, ton numéro WhatsApp est maintenant lié à ton compte Cinemistou ! "
+                    "Tu peux me demander n'importe quel film ou série dès maintenant (ex : « Ajoute Dune en français »)."
+                ),
+            }
+
+        self.db.upsert_onboarding_session(uid, now=now, state="awaiting_email")
+        return {
+            "verified": False,
+            "reply": "Quelle est ton adresse e-mail Cinemistou ?",
+        }
 
 
 class _ThreadingUnixRPCServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):

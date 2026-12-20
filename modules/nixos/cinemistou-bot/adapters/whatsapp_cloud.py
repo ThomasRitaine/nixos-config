@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import re
 import sys
 import threading
 import time
@@ -40,6 +41,57 @@ NON_RETRYABLE_META_ERRORS = frozenset(
     {131042, 131047, 131026, 131031, 131051, 131056, 130429, 190}
 )
 ALERT_THROTTLE_SEC = 3600
+
+_MD_LINK_RE = re.compile(r"\[([^\[\]\n]+)\]\((https?://[^\s()]+)\)")
+_URL_RE = re.compile(r"https?://\S+")
+_MD_HEADING_RE = re.compile(r"^[ \t]*#{1,6}[ \t]+(.+?)[ \t]*#*$", re.MULTILINE)
+_MD_BOLD_RE = re.compile(r"\*\*([^*\n]+?)\*\*")
+_MD_UNDER_BOLD_RE = re.compile(r"__([^_\n]+?)__")
+_MULTI_NL_RE = re.compile(r"\n{3,}")
+
+
+def format_for_whatsapp(text: str) -> str:
+    """Convert standard Markdown bold/links/headings to WhatsApp formatting safely."""
+    out = (text or "").replace("\r\n", "\n")
+
+    # 1. Convert Markdown links to plain URL or 'label (url)'.
+    def _replace_link(match: re.Match[str]) -> str:
+        label = match.group(1).strip()
+        url = match.group(2).strip()
+        if label == url:
+            return url
+        return f"{label} ({url})"
+
+    out = _MD_LINK_RE.sub(_replace_link, out)
+
+    # 2. Protect bare URLs so inline emphasis rules never touch '__' or '*' in URLs.
+    urls: list[str] = []
+
+    def _stash_url(match: re.Match[str]) -> str:
+        token = f"\x00WAURL{len(urls)}\x00"
+        urls.append(match.group(0))
+        return token
+
+    out = _URL_RE.sub(_stash_url, out)
+
+    # 3. Convert headings to *bold* lines, stripping inner Markdown bold markers.
+    def _replace_heading(match: re.Match[str]) -> str:
+        inner = match.group(1).strip()
+        inner = _MD_BOLD_RE.sub(r"\1", inner)
+        inner = _MD_UNDER_BOLD_RE.sub(r"\1", inner)
+        return f"*{inner}*"
+
+    out = _MD_HEADING_RE.sub(_replace_heading, out)
+
+    # 4. Convert **bold** and __bold__ to WhatsApp single *bold*.
+    out = _MD_BOLD_RE.sub(r"*\1*", out)
+    out = _MD_UNDER_BOLD_RE.sub(r"*\1*", out)
+
+    # 5. Restore protected URLs and collapse excessive blank lines.
+    for idx, url in enumerate(urls):
+        out = out.replace(f"\x00WAURL{idx}\x00", url)
+    out = _MULTI_NL_RE.sub("\n\n", out)
+    return out
 
 
 def verify_signature(raw_body: bytes, header_sig: str, app_secret: str) -> bool:
@@ -252,7 +304,7 @@ class WhatsAppCloudAdapter:
         raise MetaApiError(status, err_code, err_msg)
 
     def send_text(self, recipient_id: str, text: str) -> dict[str, Any]:
-        clean = (text or "").strip()
+        clean = format_for_whatsapp(text).strip()
         if not clean:
             raise ValueError("Refusing to send empty WhatsApp text")
         if len(clean) > 3800:
@@ -278,7 +330,7 @@ class WhatsAppCloudAdapter:
             "type": "interactive",
             "interactive": {
                 "type": "button",
-                "body": {"text": (body or "")[:1024]},
+                "body": {"text": format_for_whatsapp(body)[:1024]},
                 "action": {
                     "buttons": [
                         {
@@ -308,7 +360,7 @@ class WhatsAppCloudAdapter:
             "type": "interactive",
             "interactive": {
                 "type": "list",
-                "body": {"text": (body or "")[:1024]},
+                "body": {"text": format_for_whatsapp(body)[:1024]},
                 "action": {
                     "button": (button_label or "Choisir")[:20],
                     "sections": [

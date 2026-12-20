@@ -3,11 +3,14 @@
 
 from __future__ import annotations
 
+import base64
 import http.client
 import json
 import os
 import re
+import smtplib
 import socket
+import ssl
 import subprocess
 import threading
 import time
@@ -15,6 +18,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
 
@@ -122,6 +126,35 @@ def _read_bazarr_apikey(path: Path) -> str:
     return ""
 
 
+def _parse_jfa_ini(path: Path) -> dict[str, dict[str, str]]:
+    """Parse go-ini config.ini safely without '%' interpolation; strip matching quotes/backticks."""
+    sections: dict[str, dict[str, str]] = {}
+    if not path.is_file():
+        return sections
+    current = ""
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return sections
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            current = line[1:-1].strip().lower()
+            sections.setdefault(current, {})
+            continue
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip().lower()
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("`", '"', "'"):
+            val = val[1:-1]
+        sections.setdefault(current, {})[key] = val
+    return sections
+
+
 class SecretLoader:
     """Load local Arr/Prowlarr/Bazarr/Jellyfin/ntfy keys from env or config files."""
 
@@ -159,6 +192,11 @@ class SecretLoader:
 
     def bot_public_base_url(self) -> str:
         return os.environ.get("BOT_PUBLIC_BASE_URL", "https://bot.cinemistou.com").rstrip("/")
+
+    def jfa_go_config(self) -> dict[str, dict[str, str]]:
+        override = os.environ.get("JFA_GO_CONFIG_PATH", "").strip()
+        path = Path(override) if override else (self.base_dir / "jfa-go" / "config.ini")
+        return _parse_jfa_ini(path)
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -757,3 +795,178 @@ class NtfyClient:
 
     def notify_alert(self, title: str, message: str) -> bool:
         return self._publish({"title": title, "message": message, "priority": 4})
+
+
+class JfaGoClient:
+    """jfa-go REST API client for user lookup and email syncing (auto-relogin on 401)."""
+
+    def __init__(
+        self,
+        resolver: DockerResolver,
+        secrets: SecretLoader,
+        *,
+        container: str = "jfa-go",
+    ) -> None:
+        self.resolver = resolver
+        self.secrets = secrets
+        self.container = container
+        self._lock = threading.Lock()
+        self._token = ""
+
+    def _cfg(self) -> tuple[str, str, str, str]:
+        ini = self.secrets.jfa_go_config()
+        ui = ini.get("ui") or {}
+        jf = ini.get("jellyfin") or {}
+        port = str(ui.get("port") or "8056").strip()
+        url_base = "/" + str(ui.get("url_base") or "/accounts").strip("/")
+        if url_base == "/":
+            url_base = ""
+        username = str(jf.get("username") or "").strip()
+        password = str(jf.get("password") or "")
+        return port, url_base, username, password
+
+    def _base_url(self) -> str:
+        port, url_base, _, _ = self._cfg()
+        ip = self.resolver.get_ip(self.container, ("traefik",))
+        return f"http://{ip}:{port}{url_base}"
+
+    def _login(self) -> str:
+        _, _, username, password = self._cfg()
+        if not username or not password:
+            raise RuntimeError("Missing jfa-go [jellyfin] credentials in config.ini")
+        creds = base64.b64encode(f"{username}:{password}".encode("utf-8")).decode("ascii")
+        try:
+            data = _http_json(
+                f"{self._base_url()}/token/login",
+                headers={"Authorization": f"Basic {creds}"},
+                timeout=15.0,
+            ) or {}
+        except Exception:
+            self.resolver.invalidate(self.container)
+            raise
+        token = str(data.get("token") or "").strip()
+        if not token:
+            raise RuntimeError("jfa-go /token/login returned no token")
+        with self._lock:
+            self._token = token
+        return token
+
+    def _bearer_request(
+        self,
+        path: str,
+        *,
+        method: str = "GET",
+        payload: Any = None,
+        timeout: float = 20.0,
+    ) -> Any:
+        with self._lock:
+            tok = self._token
+        if not tok:
+            tok = self._login()
+        url = f"{self._base_url()}{path}"
+        headers = {"Authorization": f"Bearer {tok}"}
+        try:
+            return _http_json(url, method=method, headers=headers, payload=payload, timeout=timeout)
+        except urllib.error.HTTPError as exc:
+            if exc.code != 401:
+                raise
+            tok = self._login()
+            headers = {"Authorization": f"Bearer {tok}"}
+            return _http_json(url, method=method, headers=headers, payload=payload, timeout=timeout)
+        except Exception:
+            self.resolver.invalidate(self.container)
+            raise
+
+    def list_users(self) -> list[dict[str, Any]]:
+        data = self._bearer_request("/users", method="GET", timeout=20.0) or {}
+        raw_users = data.get("users") if isinstance(data, dict) else []
+        users: list[dict[str, Any]] = []
+        for item in raw_users or []:
+            if not isinstance(item, dict):
+                continue
+            uid = str(item.get("id") or "").strip()
+            if not uid:
+                continue
+            users.append(
+                {
+                    "id": uid,
+                    "name": str(item.get("name") or "").strip(),
+                    "email": str(item.get("email") or "").strip().lower(),
+                    "admin": bool(item.get("admin")) or bool(item.get("accounts_admin")),
+                    "disabled": bool(item.get("disabled")),
+                    "label": str(item.get("label") or "").strip(),
+                }
+            )
+        return users
+
+    def set_user_email(self, user_id: str, email: str) -> bool:
+        resp = self._bearer_request(
+            "/users/emails",
+            method="POST",
+            payload={str(user_id): str(email).strip().lower()},
+            timeout=20.0,
+        )
+        if isinstance(resp, dict) and resp.get("success") is False:
+            return False
+        return True
+
+
+class SmtpOtpSender:
+    """Send 6-digit verification emails using jfa-go's configured SMTP settings."""
+
+    def __init__(self, secrets: SecretLoader) -> None:
+        self.secrets = secrets
+
+    def send_otp(self, to_email: str, code: str, username: str) -> None:
+        ini = self.secrets.jfa_go_config()
+        smtp_cfg = ini.get("smtp") or {}
+        email_cfg = ini.get("email") or {}
+
+        server = str(smtp_cfg.get("server") or "").strip()
+        port = int(str(smtp_cfg.get("port") or "465").strip() or "465")
+        encryption = str(smtp_cfg.get("encryption") or "ssl_tls").strip().lower()
+        smtp_user = str(smtp_cfg.get("username") or "").strip()
+        smtp_pass = str(smtp_cfg.get("password") or "")
+        hello_host = str(smtp_cfg.get("hello_hostname") or "").strip() or None
+
+        from_addr = str(email_cfg.get("address") or smtp_user).strip()
+        from_name = str(email_cfg.get("from") or "Cinemistou").strip()
+        if not server or not from_addr:
+            raise RuntimeError("Missing SMTP server or sender address in jfa-go config.ini")
+
+        msg = EmailMessage()
+        msg["Subject"] = f"Code de vérification Cinemistou : {code}"
+        msg["From"] = f"{from_name} <{from_addr}>" if from_name else from_addr
+        msg["To"] = to_email
+        msg.set_content(
+            f"Bonjour {username},\n\n"
+            f"Ton code de vérification pour lier ton numéro WhatsApp à Cinemistou est :\n\n"
+            f"    {code}\n\n"
+            f"Ce code est valable 15 minutes.\n"
+            f"Si tu n'es pas à l'origine de cette demande, tu peux ignorer cet e-mail.\n"
+        )
+
+        ctx = ssl.create_default_context()
+        if encryption in ("ssl_tls", "ssl", "tls") or port == 465:
+            with smtplib.SMTP_SSL(
+                server,
+                port,
+                local_hostname=hello_host,
+                timeout=20,
+                context=ctx,
+            ) as client:
+                if smtp_user and smtp_pass:
+                    client.login(smtp_user, smtp_pass)
+                client.send_message(msg)
+        else:
+            with smtplib.SMTP(
+                server,
+                port,
+                local_hostname=hello_host,
+                timeout=20,
+            ) as client:
+                if encryption in ("starttls", "start_tls") or port == 587:
+                    client.starttls(context=ctx)
+                if smtp_user and smtp_pass:
+                    client.login(smtp_user, smtp_pass)
+                client.send_message(msg)
