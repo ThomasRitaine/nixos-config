@@ -110,18 +110,20 @@ in
 
   environment.etc."traefik/dynamic/cinemistou-bot.yml".source = ./traefik-route.yml;
 
-  # Read-only workspace silo owned root:cinemistou-bot so the bot cannot alter its
-  # own agent prompt, MCP server config, or fail-closed PreToolUse hook.
+  # Read-only silo owned root:cinemistou-bot under ~/.gemini/config (which agy v1.6.0
+  # discovers reliably even in non-git workspaces) so the bot cannot alter its own
+  # agent prompt, MCP server config, or fail-closed PreToolUse hook.
   systemd.tmpfiles.rules = [
     "d /var/lib/cinemistou-bot 0750 root cinemistou-bot -"
     "d /var/lib/cinemistou-bot/home 0700 cinemistou-bot cinemistou-bot -"
+    "d /var/lib/cinemistou-bot/home/.gemini 0700 cinemistou-bot cinemistou-bot -"
+    "d /var/lib/cinemistou-bot/home/.gemini/config 0750 root cinemistou-bot -"
+    "d /var/lib/cinemistou-bot/home/.gemini/config/agents 0750 root cinemistou-bot -"
+    "d /var/lib/cinemistou-bot/home/.gemini/config/agents/cinemistou-concierge 0750 root cinemistou-bot -"
+    "L+ /var/lib/cinemistou-bot/home/.gemini/config/agents/cinemistou-concierge/agent.md - - - - ${botSrc}/agent.md"
+    "L+ /var/lib/cinemistou-bot/home/.gemini/config/mcp_config.json - - - - ${mcpConfigJson}"
+    "L+ /var/lib/cinemistou-bot/home/.gemini/config/hooks.json - - - - ${hooksJson}"
     "d /var/lib/cinemistou-bot/workspace 0750 root cinemistou-bot -"
-    "d /var/lib/cinemistou-bot/workspace/.agents 0750 root cinemistou-bot -"
-    "d /var/lib/cinemistou-bot/workspace/.agents/agents 0750 root cinemistou-bot -"
-    "d /var/lib/cinemistou-bot/workspace/.agents/agents/cinemistou-concierge 0750 root cinemistou-bot -"
-    "L+ /var/lib/cinemistou-bot/workspace/.agents/agents/cinemistou-concierge/agent.md - - - - ${botSrc}/agent.md"
-    "L+ /var/lib/cinemistou-bot/workspace/.agents/mcp_config.json - - - - ${mcpConfigJson}"
-    "L+ /var/lib/cinemistou-bot/workspace/.agents/hooks.json - - - - ${hooksJson}"
     "L+ /var/lib/cinemistou-bot/agy-settings.json - - - - ${botSrc}/agy-settings.json"
     "d /home/app-manager/applications/cinemistou/req-bot 0750 app-manager users -"
   ];
@@ -230,6 +232,9 @@ in
       ReadWritePaths = [
         "/var/lib/cinemistou-bot/home"
         "-/run/cinemistou-req"
+      ];
+      ReadOnlyPaths = [
+        "/var/lib/cinemistou-bot/home/.gemini/config"
       ];
       MemoryMax = "1G";
       CPUQuota = "200%";

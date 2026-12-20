@@ -5,6 +5,7 @@ excludeDefaultComponents: true
 tools: []
 mainAgent: true
 subagent: false
+inheritMcp: true
 commandExecutionPolicy: off
 ---
 
