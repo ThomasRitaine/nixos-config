@@ -146,6 +146,7 @@ in
       ];
       RuntimeDirectory = "cinemistou-req";
       RuntimeDirectoryMode = "0750";
+      RuntimeDirectoryPreserve = "yes";
       UMask = "0007";
       Environment = [
         "PYTHONPATH=${botSrc}"
@@ -169,7 +170,7 @@ in
       pkgs.docker
       pkgs.coreutils
       pkgs.ffmpeg-headless
-      pkgs.libarchive
+      pkgs.unar
       pkgs.jq
     ];
     serviceConfig = {
@@ -191,7 +192,8 @@ in
       ExecStopPost = "${restoreFahScript}";
       Restart = "always";
       RestartSec = 5;
-      MemoryMax = "2G";
+      MemoryHigh = "2G";
+      MemoryMax = "4G";
     };
   };
 
@@ -204,6 +206,7 @@ in
       agyPkg
       pkgs.python3
       pkgs.coreutils
+      pkgs.bash
     ];
     serviceConfig = {
       User = "cinemistou-bot";

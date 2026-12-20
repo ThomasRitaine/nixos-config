@@ -43,6 +43,7 @@ CONTAINER_DOWNLOADS_BOT = "/downloads/completed/cinemistou-bot"
 FAH_MARKER = Path("/home/app-manager/applications/cinemistou/req-bot/.fah-paused")
 DEFAULT_MEDIA_BIN = "/run/current-system/sw/bin/cinemistou-media"
 STALLED_TIMEOUT_SEC = 45 * 60
+MISSING_TORRENT_TIMEOUT_SEC = 15 * 60
 MAX_RETRIES = 2
 MIN_VIDEO_BYTES = 15 * 1024 * 1024
 VIDEO_EXTS = frozenset({".mkv", ".mp4", ".m4v", ".avi"})
@@ -52,7 +53,7 @@ _UNSAFE_FS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _TITLE_LANG_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(
-            r"(?<![A-Za-z0-9])(?:VFF|TRUEFRENCH|VF2|FR2|VFI|VOF|VFB|VFQ|VF|VQ|FRENCH|FRANCAIS|FRA|FRE|FR)(?![A-Za-z0-9])",
+            r"(?<![A-Za-z0-9])(?:VFF|TRUEFRENCH|VF2|FR2|VFI|VOF|VFB|VFQ|VF|VQ|FRENCH|FRAN[CÇç]AIS|FRA|FRE|FR)(?![A-Za-z0-9])",
             re.IGNORECASE,
         ),
         "fra",
@@ -284,6 +285,10 @@ def _default_ingest_runner(cmd: list[str]) -> tuple[int, str]:
     return proc.returncode, output
 
 
+def _attempt_tag(req_id: int, retry_count: int) -> str:
+    return f"req-{req_id}" if retry_count <= 0 else f"req-{req_id}-r{retry_count}"
+
+
 class MediaWorker:
     def __init__(
         self,
@@ -333,17 +338,44 @@ class MediaWorker:
             except OSError:
                 pass
 
+    def recover_stuck_processing(self) -> int:
+        """Reset any requests orphaned in 'processing' across a restart back to 'downloading'."""
+        recovered = 0
+        for req in self.db.list_requests_by_status(("processing",)):
+            req_id = int(req["id"])
+            self.db.update_request(req_id, status="downloading", error="recovered_after_restart")
+            self.db.audit("worker", "recovered_processing", {"request_id": req_id})
+            recovered += 1
+        return recovered
+
     def _find_torrent_for_request(self, req: dict[str, Any]) -> dict[str, Any] | None:
         req_id = int(req["id"])
-        t = self.qbt.find_torrent_by_tag(f"req-{req_id}")
-        if t:
+        retry_count = int(req.get("retry_count") or 0)
+        tried = {str(h).lower() for h in ((req.get("candidate") or {}).get("_tried_hashes") or [])}
+        tried.discard("")
+        t = self.qbt.find_torrent_by_tag(_attempt_tag(req_id, retry_count))
+        if t and str(t.get("hash") or "").lower() not in tried:
             return t
         saved_hash = str(req.get("torrent_hash") or "").strip().lower()
-        if saved_hash:
+        if saved_hash and saved_hash not in tried:
             for item in self.qbt.list_bot_torrents():
                 if str(item.get("hash") or "").lower() == saved_hash:
                     return item
         return None
+
+    def _fail_request(self, req: dict[str, Any], *, reason: str, alert_title: str) -> None:
+        req_id = int(req["id"])
+        self.db.update_request(req_id, status="failed", error=reason)
+        yr = f" ({req['year']})" if req.get("year") else ""
+        for sub in req.get("subscribers") or []:
+            self.db.enqueue_notification(
+                sub,
+                f"Désolé, impossible de finaliser {req['title']}{yr} pour le moment. Thomas a été prévenu.",
+                request_id=req_id,
+                kind="failed",
+            )
+        self.ntfy.notify_alert(alert_title, f"{req['title']}{yr}: {reason[:260]}")
+        self.db.audit("worker", "request_failed", {"request_id": req_id, "reason": reason})
 
     def _compute_dest_rel(self, req: dict[str, Any]) -> str:
         media_type = str(req["media_type"])
@@ -381,7 +413,7 @@ class MediaWorker:
             return None, "no_video_files"
         with tempfile.TemporaryDirectory(prefix="cinemistou-probe-") as tmpdir:
             proc = subprocess.run(
-                ["bsdtar", "-xf", str(rar), "-C", tmpdir],
+                ["unar", "-f", "-q", "-o", tmpdir, str(rar)],
                 capture_output=True,
                 text=True,
                 timeout=300,
@@ -422,8 +454,15 @@ class MediaWorker:
                     is_anime = False
                     ep_cnt = 1
                 else:
-                    raw = self.sonarr.get_releases(arr_id, season_number=season)
                     item = self.sonarr.get_series(arr_id)
+                    if season is None:
+                        non_special = [
+                            s for s in (item.get("seasons") or []) if int(s.get("seasonNumber") or 0) > 0
+                        ]
+                        if len(non_special) != 1:
+                            raise ValueError("season_number is required to retry multi-season series")
+                        season = int(non_special[0]["seasonNumber"])
+                    raw = self.sonarr.get_releases(arr_id, season_number=season)
                     is_anime = str(item.get("seriesType") or "").lower() == "anime"
                     runtime = int(item.get("runtime") or (24 if is_anime else 45))
                     ep_cnt = int(cand.get("episode_count") or 10)
@@ -454,13 +493,16 @@ class MediaWorker:
                         tbytes, redir_magnet = self.prowlarr.fetch_torrent_or_magnet(dl_url)
                         if redir_magnet:
                             magnet = redir_magnet
+                    next_tag = _attempt_tag(req_id, retries + 1)
                     self.qbt.add_torrent(
                         torrent_bytes=tbytes,
                         magnet_url=magnet,
-                        tag=f"req-{req_id}",
+                        tag=next_tag,
                     )
-                    next_cand["_tried_hashes"] = sorted(tried_hashes | ({nh} if nh else set()))
-                    next_cand["_tried_guids"] = sorted(tried_guids | ({nguid} if nguid else set()))
+                    # Record only previously failed attempts; the active retry hash/guid
+                    # are stored on req["torrent_hash"] and next_cand["_grab"]["guid"].
+                    next_cand["_tried_hashes"] = sorted(tried_hashes)
+                    next_cand["_tried_guids"] = sorted(tried_guids)
                     self.db.update_request(
                         req_id,
                         status="downloading",
@@ -469,50 +511,39 @@ class MediaWorker:
                         candidate=next_cand,
                         increment_retry=True,
                     )
-                    self.db.audit("worker", "retry_enqueued", {"request_id": req_id, "reason": reason, "attempt": retries + 1})
+                    self.db.audit("worker", "retry_enqueued", {"request_id": req_id, "reason": reason, "attempt": retries + 1, "tag": next_tag})
                     return
             except Exception as exc:
                 reason = f"{reason}; retry_error={exc}"
 
-        self.db.update_request(req_id, status="failed", error=reason)
-        yr = f" ({req['year']})" if req.get("year") else ""
-        for sub in req.get("subscribers") or []:
-            self.db.enqueue_notification(
-                sub,
-                f"Désolé, impossible de finaliser {req['title']}{yr} pour le moment. Thomas a été prévenu.",
-                request_id=req_id,
-                kind="failed",
-            )
-        self.ntfy.notify_alert("Cinemistou Request Failed", f"{req['title']}{yr}: {reason}")
-        self.db.audit("worker", "request_failed", {"request_id": req_id, "reason": reason})
+        self._fail_request(req, reason=reason, alert_title="Cinemistou Request Failed")
 
     def _process_completed(self, req: dict[str, Any], torrent: dict[str, Any]) -> None:
         req_id = int(req["id"])
         t_hash = str(torrent.get("hash") or "").lower()
+        if t_hash:
+            req["torrent_hash"] = t_hash
         self.db.update_request(req_id, status="processing", torrent_hash=t_hash or None)
 
         try:
             relpath = extract_bot_relpath(torrent)
         except ValueError as exc:
-            self.db.update_request(req_id, status="failed", error=str(exc))
-            self.ntfy.notify_alert("Cinemistou Unsafe Path", f"req-{req_id}: {exc}")
+            self._fail_request(req, reason=str(exc), alert_title="Cinemistou Unsafe Path")
             return
 
         src_path = (self.downloads_bot / relpath).resolve()
         root_resolved = self.downloads_bot.resolve()
         if src_path != root_resolved and root_resolved not in src_path.parents:
-            self.db.update_request(req_id, status="failed", error="Source path escaped bot directory")
+            self._fail_request(req, reason="Source path escaped bot directory", alert_title="Cinemistou Unsafe Path")
             return
         if not src_path.exists():
-            self.db.update_request(req_id, status="failed", error=f"Source path missing: {relpath}")
-            self.ntfy.notify_alert("Cinemistou Missing File", f"{req['title']}: {relpath} not found")
+            self._fail_request(req, reason=f"Source path missing: {relpath}", alert_title="Cinemistou Missing File")
             return
 
         try:
             probe_info, _mode_tag = self._probe_source(src_path)
         except Exception as exc:
-            self.db.update_request(req_id, status="failed", error=f"probe_failed: {exc}")
-            self.ntfy.notify_alert("Cinemistou Probe Failed", f"{req['title']}: {exc}")
+            self._fail_request(req, reason=f"probe_failed: {exc}", alert_title="Cinemistou Probe Failed")
             return
 
         if probe_info is None:
@@ -602,22 +633,25 @@ class MediaWorker:
 
         if rc != 0:
             err_tail = out[-500:] if out else f"exit {rc}"
-            self.db.update_request(req_id, status="failed", error=f"ingest_failed: {err_tail}")
-            self.ntfy.notify_alert("Cinemistou Ingest Failed", f"{req['title']}: {err_tail[:220]}")
+            self._fail_request(req, reason=f"ingest_failed: {err_tail}", alert_title="Cinemistou Ingest Failed")
             return
 
-        # Post-import rescan, subtitles, and Jellyfin refresh.
+        # Post-import rescan (wait for completion), subtitles, and Jellyfin refresh.
         arr_id = req.get("arr_id")
         if arr_id:
             try:
                 if req["media_type"] == "movie":
-                    self.radarr.rescan_movie(int(arr_id))
+                    cmd_resp = self.radarr.rescan_movie(int(arr_id)) or {}
+                    if isinstance(cmd_resp, dict) and cmd_resp.get("id"):
+                        self.radarr.wait_command(int(cmd_resp["id"]), timeout_sec=60.0)
                     self.bazarr.sync_and_search_movie(int(arr_id))
                 else:
-                    self.sonarr.rescan_series(int(arr_id))
+                    cmd_resp = self.sonarr.rescan_series(int(arr_id)) or {}
+                    if isinstance(cmd_resp, dict) and cmd_resp.get("id"):
+                        self.sonarr.wait_command(int(cmd_resp["id"]), timeout_sec=60.0)
                     self.bazarr.sync_and_search_series(int(arr_id))
-            except Exception:
-                pass
+            except Exception as exc:
+                print(f"worker post-import sync error req-{req_id}: {exc}", file=sys.stderr)
         try:
             self.jellyfin.refresh_library()
         except Exception:
@@ -653,10 +687,18 @@ class MediaWorker:
                 print(f"worker qBt lookup error for req-{req_id}: {exc}", file=sys.stderr)
                 continue
             if not torrent:
+                if (now - int(req.get("updated_at") or now)) >= MISSING_TORRENT_TIMEOUT_SEC:
+                    self._fail_request(
+                        req,
+                        reason="torrent_missing_from_qbittorrent",
+                        alert_title="Cinemistou Missing Torrent",
+                    )
+                    handled += 1
                 continue
 
             t_hash = str(torrent.get("hash") or "").lower()
             if t_hash and not req.get("torrent_hash"):
+                req["torrent_hash"] = t_hash
                 self.db.update_request(req_id, torrent_hash=t_hash)
 
             progress = float(torrent.get("progress") or 0.0)
@@ -669,7 +711,7 @@ class MediaWorker:
                 progress == 0.0
                 and downloaded == 0
                 and num_seeds == 0
-                and num_complete == 0
+                and num_complete <= 0
                 and (now - int(req.get("updated_at") or now)) >= STALLED_TIMEOUT_SEC
             ):
                 try:
@@ -700,6 +742,9 @@ def main() -> int:
 
     worker = MediaWorker()
     worker.recover_fah_if_needed()
+    recovered = worker.recover_stuck_processing()
+    if recovered:
+        print(f"cinemistou-worker recovered {recovered} stuck processing request(s)", file=sys.stderr)
     print(f"cinemistou-worker started (poll={poll_sec}s)", file=sys.stderr)
     try:
         while not stop_event.is_set():

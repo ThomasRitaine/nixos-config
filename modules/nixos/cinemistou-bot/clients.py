@@ -12,6 +12,7 @@ import smtplib
 import socket
 import ssl
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -316,6 +317,9 @@ class ProwlarrClient:
                     req = urllib.request.Request(target, headers={"User-Agent": "cinemistou-reqd/1.0"})
                     continue
                 raise
+            except Exception:
+                self.resolver.invalidate(self.container)
+                raise
         raise RuntimeError("Too many redirects fetching torrent from Prowlarr")
 
 
@@ -335,20 +339,36 @@ class RadarrClient:
             raise RuntimeError("Missing Radarr API key")
         return {"X-Api-Key": key}
 
+    def _request(
+        self,
+        path: str,
+        *,
+        method: str = "GET",
+        payload: Any = None,
+        timeout: float = 20.0,
+    ) -> Any:
+        try:
+            return _http_json(
+                f"{self._base_url()}{path}",
+                method=method,
+                headers=self._headers(),
+                payload=payload,
+                timeout=timeout,
+            )
+        except Exception:
+            self.resolver.invalidate(self.container)
+            raise
+
     def lookup(self, term: str) -> list[dict[str, Any]]:
         q = urllib.parse.urlencode({"term": term})
-        return _http_json(f"{self._base_url()}/api/v3/movie/lookup?{q}", headers=self._headers(), timeout=20.0) or []
+        return self._request(f"/api/v3/movie/lookup?{q}", timeout=20.0) or []
 
     def get_movie_by_tmdb(self, tmdb_id: int) -> dict[str, Any] | None:
-        items = _http_json(
-            f"{self._base_url()}/api/v3/movie?tmdbId={tmdb_id}",
-            headers=self._headers(),
-            timeout=15.0,
-        ) or []
+        items = self._request(f"/api/v3/movie?tmdbId={tmdb_id}", timeout=15.0) or []
         return items[0] if items else None
 
     def get_movie(self, movie_id: int) -> dict[str, Any]:
-        return _http_json(f"{self._base_url()}/api/v3/movie/{movie_id}", headers=self._headers(), timeout=15.0)
+        return self._request(f"/api/v3/movie/{movie_id}", timeout=15.0)
 
     def add_unmonitored(
         self,
@@ -363,33 +383,37 @@ class RadarrClient:
         payload["qualityProfileId"] = quality_profile_id
         payload["minimumAvailability"] = "released"
         payload["addOptions"] = {"searchForMovie": False}
-        return _http_json(
-            f"{self._base_url()}/api/v3/movie",
-            method="POST",
-            headers=self._headers(),
-            payload=payload,
-            timeout=20.0,
-        )
+        return self._request("/api/v3/movie", method="POST", payload=payload, timeout=20.0)
 
     def get_releases(self, movie_id: int) -> list[dict[str, Any]]:
-        return _http_json(
-            f"{self._base_url()}/api/v3/release?movieId={movie_id}",
-            headers=self._headers(),
-            timeout=90.0,
-        ) or []
+        return self._request(f"/api/v3/release?movieId={movie_id}", timeout=90.0) or []
 
     def delete_movie(self, movie_id: int, *, delete_files: bool = False) -> None:
         q = urllib.parse.urlencode({"deleteFiles": str(delete_files).lower()})
-        _http_json(f"{self._base_url()}/api/v3/movie/{movie_id}?{q}", method="DELETE", headers=self._headers(), timeout=15.0)
+        self._request(f"/api/v3/movie/{movie_id}?{q}", method="DELETE", timeout=15.0)
 
     def rescan_movie(self, movie_id: int) -> Any:
-        return _http_json(
-            f"{self._base_url()}/api/v3/command",
+        return self._request(
+            "/api/v3/command",
             method="POST",
-            headers=self._headers(),
             payload={"name": "RescanMovie", "movieId": movie_id},
             timeout=15.0,
         )
+
+    def wait_command(self, cmd_id: int, timeout_sec: float = 60.0) -> bool:
+        deadline = time.monotonic() + timeout_sec
+        while time.monotonic() < deadline:
+            try:
+                cmd = self._request(f"/api/v3/command/{int(cmd_id)}", timeout=10.0) or {}
+                status = str(cmd.get("status") or "").lower()
+                if status == "completed":
+                    return True
+                if status in ("failed", "aborted", "cancelled", "orphaned"):
+                    return False
+            except Exception:
+                return False
+            time.sleep(2.0)
+        return False
 
 
 class SonarrClient:
@@ -408,20 +432,39 @@ class SonarrClient:
             raise RuntimeError("Missing Sonarr API key")
         return {"X-Api-Key": key}
 
+    def _request(
+        self,
+        path: str,
+        *,
+        method: str = "GET",
+        payload: Any = None,
+        timeout: float = 20.0,
+    ) -> Any:
+        try:
+            return _http_json(
+                f"{self._base_url()}{path}",
+                method=method,
+                headers=self._headers(),
+                payload=payload,
+                timeout=timeout,
+            )
+        except Exception:
+            self.resolver.invalidate(self.container)
+            raise
+
     def lookup(self, term: str) -> list[dict[str, Any]]:
         q = urllib.parse.urlencode({"term": term})
-        return _http_json(f"{self._base_url()}/api/v3/series/lookup?{q}", headers=self._headers(), timeout=20.0) or []
+        return self._request(f"/api/v3/series/lookup?{q}", timeout=20.0) or []
 
     def get_series_by_tvdb(self, tvdb_id: int) -> dict[str, Any] | None:
-        items = _http_json(
-            f"{self._base_url()}/api/v3/series?tvdbId={tvdb_id}",
-            headers=self._headers(),
-            timeout=15.0,
-        ) or []
+        items = self._request(f"/api/v3/series?tvdbId={tvdb_id}", timeout=15.0) or []
         return items[0] if items else None
 
     def get_series(self, series_id: int) -> dict[str, Any]:
-        return _http_json(f"{self._base_url()}/api/v3/series/{series_id}", headers=self._headers(), timeout=15.0)
+        return self._request(f"/api/v3/series/{series_id}", timeout=15.0)
+
+    def get_episode_files(self, series_id: int) -> list[dict[str, Any]]:
+        return self._request(f"/api/v3/episodefile?seriesId={int(series_id)}", timeout=15.0) or []
 
     def add_unmonitored(
         self,
@@ -439,13 +482,7 @@ class SonarrClient:
             "searchForMissingEpisodes": False,
             "searchForCutoffUnmetEpisodes": False,
         }
-        return _http_json(
-            f"{self._base_url()}/api/v3/series",
-            method="POST",
-            headers=self._headers(),
-            payload=payload,
-            timeout=20.0,
-        )
+        return self._request("/api/v3/series", method="POST", payload=payload, timeout=20.0)
 
     def get_releases(
         self,
@@ -458,24 +495,41 @@ class SonarrClient:
         if episode_id is not None:
             params["episodeId"] = episode_id
         else:
+            if season_number is None:
+                raise ValueError(
+                    "Sonarr /api/v3/release requires season_number when episode_id is omitted"
+                )
             params["seriesId"] = series_id
-            if season_number is not None:
-                params["seasonNumber"] = season_number
+            params["seasonNumber"] = season_number
         q = urllib.parse.urlencode(params)
-        return _http_json(f"{self._base_url()}/api/v3/release?{q}", headers=self._headers(), timeout=90.0) or []
+        return self._request(f"/api/v3/release?{q}", timeout=90.0) or []
 
     def delete_series(self, series_id: int, *, delete_files: bool = False) -> None:
         q = urllib.parse.urlencode({"deleteFiles": str(delete_files).lower()})
-        _http_json(f"{self._base_url()}/api/v3/series/{series_id}?{q}", method="DELETE", headers=self._headers(), timeout=15.0)
+        self._request(f"/api/v3/series/{series_id}?{q}", method="DELETE", timeout=15.0)
 
     def rescan_series(self, series_id: int) -> Any:
-        return _http_json(
-            f"{self._base_url()}/api/v3/command",
+        return self._request(
+            "/api/v3/command",
             method="POST",
-            headers=self._headers(),
             payload={"name": "RescanSeries", "seriesId": series_id},
             timeout=15.0,
         )
+
+    def wait_command(self, cmd_id: int, timeout_sec: float = 60.0) -> bool:
+        deadline = time.monotonic() + timeout_sec
+        while time.monotonic() < deadline:
+            try:
+                cmd = self._request(f"/api/v3/command/{int(cmd_id)}", timeout=10.0) or {}
+                status = str(cmd.get("status") or "").lower()
+                if status == "completed":
+                    return True
+                if status in ("failed", "aborted", "cancelled", "orphaned"):
+                    return False
+            except Exception:
+                return False
+            time.sleep(2.0)
+        return False
 
 
 class JellyfinClient:
@@ -514,11 +568,15 @@ class JellyfinClient:
         now = time.monotonic()
         with self._lock:
             if not self._items_cache or now >= self._cache_expiry:
-                raw = _http_json(
-                    f"{self._base_url()}/Items?IncludeItemTypes=Movie,Series&Recursive=true&Fields=ProviderIds,MediaSources",
-                    headers=self._headers(),
-                    timeout=30.0,
-                ) or {}
+                try:
+                    raw = _http_json(
+                        f"{self._base_url()}/Items?IncludeItemTypes=Movie,Series&Recursive=true&Fields=ProviderIds,MediaSources",
+                        headers=self._headers(),
+                        timeout=30.0,
+                    ) or {}
+                except Exception:
+                    self.resolver.invalidate(self.container)
+                    raise
                 self._items_cache = list(raw.get("Items") or [])
                 self._cache_expiry = now + self.cache_ttl
             items = list(self._items_cache)
@@ -541,6 +599,25 @@ class JellyfinClient:
                             audio_langs.add(lang)
                         elif st.get("Type") == "Subtitle":
                             sub_langs.add(lang)
+                if media_type == "series" and not audio_langs and item.get("Id"):
+                    try:
+                        ep_raw = _http_json(
+                            f"{self._base_url()}/Items?ParentId={urllib.parse.quote(str(item['Id']))}&IncludeItemTypes=Episode&Recursive=true&Fields=MediaSources&Limit=5",
+                            headers=self._headers(),
+                            timeout=20.0,
+                        ) or {}
+                        for ep in ep_raw.get("Items") or []:
+                            for ms in ep.get("MediaSources") or []:
+                                for st in ms.get("MediaStreams") or []:
+                                    lang = str(st.get("Language") or "").strip().lower()
+                                    if not lang:
+                                        continue
+                                    if st.get("Type") == "Audio":
+                                        audio_langs.add(lang)
+                                    elif st.get("Type") == "Subtitle":
+                                        sub_langs.add(lang)
+                    except Exception:
+                        self.resolver.invalidate(self.container)
                 return {
                     "id": item.get("Id"),
                     "name": item.get("Name"),
@@ -552,7 +629,11 @@ class JellyfinClient:
     def refresh_library(self) -> None:
         if not self.is_configured():
             return
-        _http_json(f"{self._base_url()}/Library/Refresh", method="POST", headers=self._headers(), timeout=15.0)
+        try:
+            _http_json(f"{self._base_url()}/Library/Refresh", method="POST", headers=self._headers(), timeout=15.0)
+        except Exception:
+            self.resolver.invalidate(self.container)
+            raise
 
 
 class QBittorrentClient:
@@ -573,6 +654,20 @@ class QBittorrentClient:
         raw = self._docker_curl(["http://127.0.0.1:8080/api/v2/torrents/categories"])
         cats = json.loads(raw.decode("utf-8") or "{}")
         if category in cats:
+            cat_info = cats.get(category) or {}
+            cur_path = str(cat_info.get("savePath") or cat_info.get("save_path") or "").rstrip("/")
+            if cur_path != savepath.rstrip("/"):
+                self._docker_curl(
+                    [
+                        "-X",
+                        "POST",
+                        "--data-urlencode",
+                        f"category={category}",
+                        "--data-urlencode",
+                        f"savePath={savepath}",
+                        "http://127.0.0.1:8080/api/v2/torrents/editCategory",
+                    ]
+                )
             return
         self._docker_curl(
             [
@@ -601,19 +696,31 @@ class QBittorrentClient:
         args = [
             "-X",
             "POST",
-            "-F",
+            "--form-string",
+            "autoTMM=false",
+            "--form-string",
             f"category={category}",
-            "-F",
+            "--form-string",
             f"savepath={savepath}",
-            "-F",
+            "--form-string",
             f"tags={tag}",
         ]
         if torrent_bytes:
             args.extend(["-F", "torrents=@-;filename=request.torrent", "http://127.0.0.1:8080/api/v2/torrents/add"])
-            self._docker_curl(args, stdin_bytes=torrent_bytes)
+            out = self._docker_curl(args, stdin_bytes=torrent_bytes)
         else:
-            args.extend(["-F", f"urls={magnet_url}", "http://127.0.0.1:8080/api/v2/torrents/add"])
-            self._docker_curl(args)
+            args.extend(["--form-string", f"urls={magnet_url}", "http://127.0.0.1:8080/api/v2/torrents/add"])
+            out = self._docker_curl(args)
+        body = out.decode("utf-8", errors="replace").strip()
+        if body == "Fails.":
+            raise RuntimeError("qBittorrent rejected torrent (Fails. — invalid or already exists)")
+        if body.startswith("{"):
+            try:
+                parsed = json.loads(body)
+                if int(parsed.get("success_count") or 0) == 0 and int(parsed.get("pending_count") or 0) == 0:
+                    raise RuntimeError(f"qBittorrent rejected torrent ({body})")
+            except json.JSONDecodeError:
+                pass
 
     def list_bot_torrents(self) -> list[dict[str, Any]]:
         q = urllib.parse.urlencode({"category": BOT_QBT_CATEGORY})
@@ -691,21 +798,23 @@ class BazarrClient:
 
     def sync_and_search_movie(self, radarr_id: int) -> bool:
         try:
-            self._form_request("/api/system/tasks", "POST", {"taskid": "update_movies"})
+            self._form_request("/api/movies", "PATCH", {"radarrid": radarr_id, "action": "sync"})
             self._form_request("/api/movies", "PATCH", {"radarrid": radarr_id, "action": "scan-disk"})
             self._form_request("/api/movies", "PATCH", {"radarrid": radarr_id, "action": "search-missing"})
             return True
-        except Exception:
+        except Exception as exc:
+            print(f"[bazarr] sync_and_search_movie({radarr_id}) failed: {exc}", file=sys.stderr)
             self.resolver.invalidate(self.container)
             return False
 
     def sync_and_search_series(self, sonarr_id: int) -> bool:
         try:
-            self._form_request("/api/system/tasks", "POST", {"taskid": "update_series"})
+            self._form_request("/api/series", "PATCH", {"seriesid": sonarr_id, "action": "sync"})
             self._form_request("/api/series", "PATCH", {"seriesid": sonarr_id, "action": "scan-disk"})
             self._form_request("/api/series", "PATCH", {"seriesid": sonarr_id, "action": "search-missing"})
             return True
-        except Exception:
+        except Exception as exc:
+            print(f"[bazarr] sync_and_search_series({sonarr_id}) failed: {exc}", file=sys.stderr)
             self.resolver.invalidate(self.container)
             return False
 
@@ -768,6 +877,7 @@ class NtfyClient:
             _http_json(f"http://{ip}:{self.port}", method="POST", headers=headers, payload=body, timeout=10.0)
             return True
         except Exception:
+            self.resolver.invalidate(self.container)
             return False
 
     def notify_request(self, user_name: str, title: str, year: int | None, lang_label: str, size_gb: float, seeders: int) -> bool:

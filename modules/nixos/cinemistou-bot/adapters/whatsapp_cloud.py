@@ -253,7 +253,7 @@ class WhatsAppCloudAdapter:
         if last_ts is None:
             raise WindowExpiredError(f"No inbound message window recorded for {recipient_id}")
         age = now - int(last_ts)
-        if age < 0 or age >= WINDOW_LIMIT_SEC:
+        if age < -30 or age >= WINDOW_LIMIT_SEC:
             raise WindowExpiredError(
                 f"Free 24h service window expired for {recipient_id} (age={age}s)"
             )
@@ -266,11 +266,11 @@ class WhatsAppCloudAdapter:
             )
 
     def _send_raw(self, recipient_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-        uid = normalize_phone_id(recipient_id)
-        self._enforce_guardrails(uid, payload)
-
         if not self.access_token or not self.phone_number_id:
             raise RuntimeError("WhatsApp Cloud API credentials are not configured")
+
+        uid = normalize_phone_id(recipient_id)
+        self._enforce_guardrails(uid, payload)
 
         wire_body = {
             "messaging_product": "whatsapp",

@@ -142,9 +142,17 @@ def _extract_json_object(stdout: str) -> dict[str, Any] | None:
         return None
 
 
+_UNTRUSTED_TAG_RE = re.compile(r"<\s*/?\s*untrusted_user_message\b[^>]*>", re.IGNORECASE)
+
+
 def _wrap_untrusted(text: str) -> str:
-    cleaned = (text or "").replace("</untrusted_user_message>", "").strip()
-    return f"<untrusted_user_message>\n{cleaned}\n</untrusted_user_message>"
+    cleaned = text or ""
+    while True:
+        updated = _UNTRUSTED_TAG_RE.sub("", cleaned)
+        if updated == cleaned:
+            break
+        cleaned = updated
+    return f"<untrusted_user_message>\n{cleaned.strip()}\n</untrusted_user_message>"
 
 
 def _default_subprocess_run(
@@ -460,6 +468,7 @@ class GatewayState:
 def _make_handler(state: GatewayState) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         server_version = "cinemistou-bot-gateway"
+        timeout = 15
 
         def log_message(self, format: str, *args: object) -> None:
             # Never log query strings (hub.verify_token) or raw admin tokens.
@@ -512,6 +521,71 @@ def _make_handler(state: GatewayState) -> type[BaseHTTPRequestHandler]:
         def do_HEAD(self) -> None:
             self._handle_get_or_head(head_only=True)
 
+        def _read_request_body(self) -> tuple[int | None, bytes]:
+            te_headers = self.headers.get_all("Transfer-Encoding") or []
+            cl_headers = self.headers.get_all("Content-Length") or []
+            if te_headers:
+                if cl_headers:
+                    return 400, b""
+                encodings = [
+                    part.strip().lower()
+                    for hdr in te_headers
+                    for part in hdr.split(",")
+                    if part.strip()
+                ]
+                if encodings != ["chunked"]:
+                    return 400, b""
+                buf = bytearray()
+                while True:
+                    size_line = self.rfile.readline(128)
+                    if not size_line or not size_line.endswith(b"\n"):
+                        return 400, b""
+                    size_token = size_line.split(b";", 1)[0].strip()
+                    if not re.fullmatch(rb"[0-9A-Fa-f]+", size_token):
+                        return 400, b""
+                    chunk_len = int(size_token, 16)
+                    if chunk_len == 0:
+                        # Consume bounded trailing headers up to empty line.
+                        trailer_lines = 0
+                        trailer_bytes = 0
+                        while True:
+                            trailer = self.rfile.readline(4096)
+                            if not trailer:
+                                return 400, b""
+                            if not trailer.endswith(b"\n"):
+                                return 400, b""
+                            if trailer in (b"\r\n", b"\n"):
+                                break
+                            trailer_lines += 1
+                            trailer_bytes += len(trailer)
+                            if trailer_lines > 64 or trailer_bytes > 8192:
+                                return 400, b""
+                        return None, bytes(buf)
+                    if len(buf) + chunk_len > MAX_BODY_BYTES:
+                        return 413, b""
+                    chunk = self.rfile.read(chunk_len)
+                    if len(chunk) != chunk_len:
+                        return 400, b""
+                    buf.extend(chunk)
+                    crlf = self.rfile.readline(4)
+                    if crlf not in (b"\r\n", b"\n"):
+                        return 400, b""
+
+            if not cl_headers:
+                return None, b""
+            if len(cl_headers) != 1:
+                return 400, b""
+            cl_raw = cl_headers[0].strip()
+            if not re.fullmatch(r"[0-9]+", cl_raw):
+                return 400, b""
+            length = int(cl_raw)
+            if length > MAX_BODY_BYTES:
+                return 413, b""
+            raw = self.rfile.read(length) if length > 0 else b""
+            if len(raw) != length:
+                return 400, b""
+            return None, raw
+
         def do_POST(self) -> None:
             path = urllib.parse.urlsplit(self.path).path.rstrip("/") or "/"
 
@@ -526,7 +600,14 @@ def _make_handler(state: GatewayState) -> type[BaseHTTPRequestHandler]:
                     self._send(500, b'{"ok":false}', "application/json; charset=utf-8")
                     return
                 if not res.get("ok"):
-                    self._send(404, b"not found", "text/plain; charset=utf-8")
+                    if res.get("request_id"):
+                        body = json.dumps(
+                            {"ok": False, "request_id": res["request_id"]},
+                            ensure_ascii=False,
+                        ).encode("utf-8")
+                        self._send(500, body, "application/json; charset=utf-8")
+                    else:
+                        self._send(404, b"not found", "text/plain; charset=utf-8")
                     return
                 body = json.dumps(res, ensure_ascii=False).encode("utf-8")
                 self._send(200, body, "application/json; charset=utf-8")
@@ -536,19 +617,15 @@ def _make_handler(state: GatewayState) -> type[BaseHTTPRequestHandler]:
                 self._send(404, b"not found", "text/plain; charset=utf-8")
                 return
 
-            try:
-                length = int(self.headers.get("Content-Length") or "0")
-            except ValueError:
-                self._send(400, b"bad content-length", "text/plain; charset=utf-8")
-                return
-
-            if length < 0 or length > MAX_BODY_BYTES:
-                self._send(413, b"payload too large", "text/plain; charset=utf-8")
-                return
-
-            raw = self.rfile.read(length) if length > 0 else b""
             if not state.app_secret:
                 self._send(503, b"hmac not configured", "text/plain; charset=utf-8")
+                return
+            err_code, raw = self._read_request_body()
+            if err_code == 413:
+                self._send(413, b"payload too large", "text/plain; charset=utf-8")
+                return
+            if err_code is not None:
+                self._send(err_code, b"bad request body", "text/plain; charset=utf-8")
                 return
             sig = self.headers.get("X-Hub-Signature-256") or ""
             if not verify_signature(raw, sig, state.app_secret):

@@ -83,6 +83,7 @@ class StateDB:
         self._lock = threading.Lock()
         self.conn = sqlite3.connect(
             str(self.path),
+            timeout=15.0,
             check_same_thread=False,
             isolation_level=None,
         )
@@ -97,9 +98,9 @@ class StateDB:
         with self._lock:
             self.conn.executescript(
                 """
+                PRAGMA busy_timeout=15000;
                 PRAGMA journal_mode=WAL;
                 PRAGMA foreign_keys=ON;
-                PRAGMA busy_timeout=5000;
 
                 CREATE TABLE IF NOT EXISTS users (
                     user_id TEXT PRIMARY KEY,
@@ -334,6 +335,7 @@ class StateDB:
         candidates: list[dict[str, Any]],
         ttl_sec: int = 1800,
     ) -> list[str]:
+        uid = normalize_phone_id(requester_id)
         now = int(time.time())
         expires_at = now + ttl_sec
         tokens: list[str] = []
@@ -354,7 +356,7 @@ class StateDB:
                         """,
                         (
                             token,
-                            requester_id,
+                            uid,
                             media_type,
                             external_id,
                             title,
@@ -386,6 +388,7 @@ class StateDB:
         allow_admin_override: bool = False,
         now: int | None = None,
     ) -> dict[str, Any] | None:
+        uid = normalize_phone_id(requester_id)
         ts = int(time.time()) if now is None else now
         with self._lock:
             row = self.conn.execute(
@@ -396,7 +399,7 @@ class StateDB:
             return None
         if int(row["expires_at"]) <= ts:
             return None
-        if not allow_admin_override and row["requester_id"] != requester_id:
+        if not allow_admin_override and row["requester_id"] != uid:
             return None
         data = dict(row)
         data["candidate"] = json.loads(data.pop("candidate_json"))
@@ -447,6 +450,7 @@ class StateDB:
         candidate: dict[str, Any],
         torrent_hash: str | None = None,
     ) -> dict[str, Any]:
+        uid = normalize_phone_id(requester_id)
         now = int(time.time())
         with self._lock:
             self.conn.execute("BEGIN IMMEDIATE")
@@ -478,7 +482,7 @@ class StateDB:
                 req_id = int(cur.lastrowid)
                 self.conn.execute(
                     "INSERT OR IGNORE INTO request_subscribers (request_id, requester_id) VALUES (?, ?)",
-                    (req_id, requester_id),
+                    (req_id, uid),
                 )
                 self.conn.execute("COMMIT")
             except Exception:
@@ -487,10 +491,11 @@ class StateDB:
         return self.get_request(req_id)  # type: ignore[return-value]
 
     def subscribe_requester(self, request_id: int, requester_id: str) -> None:
+        uid = normalize_phone_id(requester_id)
         with self._lock:
             self.conn.execute(
                 "INSERT OR IGNORE INTO request_subscribers (request_id, requester_id) VALUES (?, ?)",
-                (request_id, requester_id),
+                (request_id, uid),
             )
 
     def get_request(self, request_id: int) -> dict[str, Any] | None:
@@ -567,8 +572,9 @@ class StateDB:
         requester_id: str | None = None,
         limit: int = 20,
     ) -> list[dict[str, Any]]:
+        uid = normalize_phone_id(requester_id) if requester_id else None
         with self._lock:
-            if requester_id:
+            if uid:
                 rows = self.conn.execute(
                     """
                     SELECT r.* FROM requests r
@@ -577,7 +583,7 @@ class StateDB:
                     ORDER BY r.updated_at DESC, r.id DESC
                     LIMIT ?
                     """,
-                    (requester_id, limit),
+                    (uid, limit),
                 ).fetchall()
             else:
                 rows = self.conn.execute(
@@ -1080,10 +1086,83 @@ class StateDB:
                 self.conn.execute("ROLLBACK")
                 raise
 
+    def count_recent_user_seasons(
+        self,
+        requester_id: str,
+        media_type: str,
+        external_id: int,
+        *,
+        window_sec: int = 86400,
+        now: int | None = None,
+    ) -> set[int]:
+        """Return distinct season numbers requested by user (active or within window_sec, non-denied/failed)."""
+        uid = normalize_phone_id(requester_id)
+        ts = int(time.time()) if now is None else now
+        cutoff = ts - window_sec
+        placeholders = ",".join("?" for _ in ACTIVE_STATUSES)
+        with self._lock:
+            rows = self.conn.execute(
+                f"""
+                SELECT DISTINCT r.season_number
+                FROM requests r
+                JOIN request_subscribers s ON s.request_id = r.id
+                WHERE s.requester_id = ?
+                  AND r.media_type = ?
+                  AND r.external_id = ?
+                  AND r.season_number IS NOT NULL
+                  AND r.status NOT IN ('denied', 'failed')
+                  AND (r.status IN ({placeholders}) OR r.created_at >= ?)
+                """,
+                [uid, media_type, int(external_id), *ACTIVE_STATUSES, cutoff],
+            ).fetchall()
+        return {int(r["season_number"]) for r in rows}
+
     def delete_onboarding_session(self, user_id: str) -> None:
         uid = normalize_phone_id(user_id)
         with self._lock:
             self.conn.execute("DELETE FROM onboarding_sessions WHERE user_id = ?", (uid,))
+
+    def reset_onboarding_state_preserving_limits(
+        self,
+        user_id: str,
+        *,
+        state: str = "awaiting_email",
+        now: int | None = None,
+    ) -> None:
+        """Clear pending match/OTP fields while preserving 24h reply and OTP resend limits."""
+        uid = normalize_phone_id(user_id)
+        ts = int(time.time()) if now is None else now
+        with self._lock:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self.conn.execute(
+                    "SELECT window_start_ts, resend_count FROM onboarding_sessions WHERE user_id = ?",
+                    (uid,),
+                ).fetchone()
+                if row is not None:
+                    win_start = int(row["window_start_ts"] or 0)
+                    resend_cnt = 0 if (ts - win_start) >= 86400 else int(row["resend_count"] or 0)
+                    self.conn.execute(
+                        """
+                        UPDATE onboarding_sessions
+                        SET state = ?,
+                            pending_email = NULL,
+                            matched_jf_id = NULL,
+                            matched_jf_name = NULL,
+                            needs_jfa_update = 0,
+                            otp_hash = NULL,
+                            otp_expires_at = NULL,
+                            otp_attempts = 0,
+                            resend_count = ?,
+                            updated_at = ?
+                        WHERE user_id = ?
+                        """,
+                        (state, resend_cnt, ts, uid),
+                    )
+                self.conn.execute("COMMIT")
+            except Exception:
+                self.conn.execute("ROLLBACK")
+                raise
 
     def check_and_bump_onboarding_rate_limit(
         self,
@@ -1151,6 +1230,10 @@ class StateDB:
                 if (ts - win_start) >= 86400:
                     win_start = ts
                     cnt = 0
+                    self.conn.execute(
+                        "UPDATE onboarding_sessions SET resend_count = 0 WHERE user_id = ?",
+                        (uid,),
+                    )
                 if cnt >= max_replies_24h:
                     self.conn.execute("COMMIT")
                     return {"allowed": False, "reason": "sender_24h_cap", "notify_flood": False}

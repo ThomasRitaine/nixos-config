@@ -7,6 +7,7 @@
 {
   imports = [
     ./memory
+    ./review
   ];
 
   environment.systemPackages = [

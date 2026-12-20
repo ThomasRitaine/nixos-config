@@ -251,7 +251,32 @@ class TestOnboardingStateMachine(unittest.TestCase):
             self.assertIn("Code incorrect", r_w["reply"])
         r_lock = self.svc._onboarding_step({"user_id": uid_otp, "text": wrong})
         self.assertIn("Trop d'essais", r_lock["reply"])
-        self.assertIsNone(self.db.get_onboarding_session(uid_otp))
+        locked_sess = self.db.get_onboarding_session(uid_otp)
+        self.assertIsNotNone(locked_sess)
+        self.assertEqual(locked_sess["state"], "awaiting_email")
+        self.assertIsNone(locked_sess["otp_hash"])
+        self.assertEqual(locked_sess["reply_count_24h"], 8)
+        # 9th message on locked sender is silenced (proves reply_count_24h survived lockout).
+        r_silenced = self.svc._onboarding_step({"user_id": uid_otp, "text": "newbob@example.com"})
+        self.assertIsNone(r_silenced["reply"])
+
+        # Cooldown and resend_count persist across "recommencer".
+        uid_cd = "+33600000015"
+        self.svc._onboarding_step({"user_id": uid_cd, "text": "hi"})
+        self.svc._onboarding_step({"user_id": uid_cd, "text": "newbob@example.com"})
+        self.svc._onboarding_step({"user_id": uid_cd, "text": "Bob"})
+        self.svc._onboarding_step({"user_id": uid_cd, "text": "recommencer"})
+        self.svc._onboarding_step({"user_id": uid_cd, "text": "newbob@example.com"})
+        r_cd = self.svc._onboarding_step({"user_id": uid_cd, "text": "Bob"})
+        self.assertIn("Patiente encore", r_cd["reply"])
+        self.now += 120
+        r_reset_ok = self.svc._onboarding_step({"user_id": uid_cd, "text": "Bob"})
+        self.assertIn("envoyer un code à 6 chiffres", r_reset_ok["reply"])
+        self.assertEqual(self.db.get_onboarding_session(uid_cd)["resend_count"], 1)
+        self.svc._onboarding_step({"user_id": uid_cd, "text": "recommencer"})
+        after_reset = self.db.get_onboarding_session(uid_cd)
+        self.assertEqual(after_reset["resend_count"], 1)
+        self.assertIsNotNone(after_reset["last_otp_sent_at"])
 
         # 5. Per-sender 24h cap (8 replies) silences reply to protect €0.00 Meta quota.
         uid_rl = "+33600000014"
@@ -261,6 +286,70 @@ class TestOnboardingStateMachine(unittest.TestCase):
         blocked = self.svc._onboarding_step({"user_id": uid_rl, "text": "encore"})
         self.assertIsNone(blocked["reply"])
         self.assertFalse(blocked["verified"])
+
+    def test_sequential_four_seasons_forces_approval_and_check_library_reads_episodes(self) -> None:
+        uid = "+33600000020"
+        self.db.add_user(uid, "Alice", "wa")
+        for s in (1, 2, 3):
+            self.db.create_request(
+                requester_id=uid,
+                media_type="series",
+                external_id=999,
+                arr_id=7,
+                title="Long Show",
+                year=2020,
+                original_lang="eng",
+                requested_lang="original",
+                season_number=s,
+                status="downloading",
+                candidate={"size_gb": 5.0},
+            )
+        cand_tok = self.db.mint_candidates(
+            requester_id=uid,
+            media_type="series",
+            external_id=999,
+            arr_id=7,
+            title="Long Show",
+            year=2020,
+            original_lang="eng",
+            requested_lang="original",
+            season_number=4,
+            seasons_count=1,
+            candidates=[
+                {
+                    "size_gb": 5.0,
+                    "episode_count": 10,
+                    "audio_class": "original",
+                    "seeders": 25,
+                    "needs_downscale": False,
+                    "requires_approval": False,
+                    "_grab": {"guid": "g4", "info_hash": "h4", "download_url": ""},
+                }
+            ],
+        )[0]
+        res = self.svc._grab({"requester_id": uid, "candidate_token": cand_tok})
+        self.assertEqual(res["status"], "awaiting_approval")
+        self.ntfy.notify_approval.assert_called_once()
+
+        sonarr = mock.Mock()
+        sonarr.get_series_by_tvdb.return_value = {
+            "id": 7,
+            "title": "Long Show",
+            "originalLanguage": {"name": "English"},
+            "statistics": {"episodeFileCount": 2},
+        }
+        sonarr.get_episode_files.return_value = [
+            {"mediaInfo": {"audioLanguages": "eng/fra", "subtitles": "fra"}}
+        ]
+        jf = mock.Mock()
+        jf.find_by_provider_id.side_effect = RuntimeError("jf unreachable")
+        svc = ReqService(db=self.db, ntfy=self.ntfy, now_fn=lambda: self.now)
+        svc.sonarr = sonarr
+        svc.jellyfin = jf
+        lib = svc._check_library({"media_type": "series", "external_id": 999})
+        self.assertTrue(lib["exists"])
+        self.assertEqual(sorted(lib["audio_languages"]), ["eng", "fra"])
+        sonarr.get_episode_files.assert_called_once_with(7)
 
 
 class TestGatewayOnboardingIntegration(unittest.TestCase):

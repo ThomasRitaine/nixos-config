@@ -6,6 +6,7 @@ UPLOADER="$BASE/media-uploader"
 S3="$BASE/media-s3"
 DOWNLOADS_BOT="$BASE/qbittorrent-downloads/completed/cinemistou-bot"
 LOG="$BASE/cinemistou-media.log"
+INGEST_EXTRACT_DIR=""
 
 die() {
   echo "ERROR: $*" >&2
@@ -674,10 +675,10 @@ cmd_ingest() {
 
   # Read-only discovery: NEVER modify, move, or delete files under $DOWNLOADS_BOT.
   local scan_root="$src_path"
-  local extract_dir=""
+  INGEST_EXTRACT_DIR=""
   cleanup_ingest() {
-    if [[ -n "$extract_dir" && -d "$extract_dir" ]]; then
-      rm -rf -- "$extract_dir"
+    if [[ -n "${INGEST_EXTRACT_DIR:-}" && -d "${INGEST_EXTRACT_DIR}" ]]; then
+      rm -rf -- "$INGEST_EXTRACT_DIR"
     fi
   }
   trap cleanup_ingest EXIT
@@ -699,23 +700,29 @@ cmd_ingest() {
   fi
 
   if (( ${#files[@]} == 0 )) && [[ -d "$src_path" ]]; then
-    local rar_archive=""
-    rar_archive="$(find "$src_path" -type f \( -iname '*.part01.rar' -o -iname '*.part1.rar' \) -print0 | sort -z | head -z -n 1 | tr -d '\0' || true)"
-    if [[ -z "$rar_archive" ]]; then
-      rar_archive="$(find "$src_path" -type f -iname '*.rar' -print0 | sort -z | head -z -n 1 | tr -d '\0' || true)"
-    fi
-    if [[ -n "$rar_archive" ]]; then
+    local rar_archives=() rar_file=""
+    mapfile -d $'\0' -t rar_archives < <(
+      find "$src_path" -type f \
+        \( -iregex '.*\.part0*1\.rar$' \
+           -o \( -iname '*.rar' ! -iregex '.*\.part[0-9]+\.rar$' \) \) \
+        -print0 | sort -z
+    )
+    if (( ${#rar_archives[@]} > 0 )); then
       if (( dry_run == 1 )); then
-        echo "[dry-run] Would extract RAR archive: $rar_archive"
+        for rar_file in "${rar_archives[@]}"; do
+          echo "[dry-run] Would extract RAR archive: $rar_file"
+        done
         return 0
       fi
-      extract_dir="$(resolve_under "$UPLOADER" ".extract/ingest-$$")"
-      mkdir -p -- "$extract_dir"
-      log_msg "ingest extract: $rar_archive -> $extract_dir"
-      bsdtar -xf "$rar_archive" -C "$extract_dir"
-      scan_root="$extract_dir"
+      INGEST_EXTRACT_DIR="$(resolve_under "$UPLOADER" ".extract/ingest-$$")"
+      mkdir -p -- "$INGEST_EXTRACT_DIR"
+      for rar_file in "${rar_archives[@]}"; do
+        log_msg "ingest extract: $rar_file -> $INGEST_EXTRACT_DIR"
+        unar -f -q -o "$INGEST_EXTRACT_DIR" "$rar_file"
+      done
+      scan_root="$INGEST_EXTRACT_DIR"
       mapfile -d $'\0' -t files < <(
-        find "$extract_dir" -type f -size +15M \
+        find "$INGEST_EXTRACT_DIR" -type f -size +15M \
           \( -iname '*.mkv' -o -iname '*.mp4' -o -iname '*.m4v' -o -iname '*.avi' \) \
           ! -ipath '*/sample/*' ! -iname '*sample*' \
           -print0 | sort -z
@@ -779,7 +786,7 @@ cmd_ingest() {
         else $l[0:3] end;
       def infertitle($title):
         (($title // "") | ascii_upcase) as $t |
-        if ($t | test("(^|[^A-Z0-9])(VFF|TRUEFRENCH|VF2|VFI|VOF|VFB|VFQ|VF|FRENCH|FRANCAIS|FR)([^A-Z0-9]|$)")) then "fra"
+        if ($t | test("(^|[^A-Z0-9])(VFF|TRUEFRENCH|VF2|FR2|VFI|VOF|VFB|VFQ|VF|VQ|FRENCH|FRAN[CÇç]AIS|FRA|FRE|FR)([^A-Z0-9]|$)")) then "fra"
         elif ($t | test("(^|[^A-Z0-9])(ENGLISH|ENG|VO|EN)([^A-Z0-9]|$)")) then "eng"
         elif ($t | test("(^|[^A-Z0-9])(JAPANESE|JAP|JPN)([^A-Z0-9]|$)")) then "jpn"
         elif ($t | test("(^|[^A-Z0-9])(KOREAN|KOR)([^A-Z0-9]|$)")) then "kor"
@@ -816,6 +823,7 @@ cmd_ingest() {
         v_bitrate: (($v.bit_rate // $fmt.bit_rate // "0") | tonumber? // 0),
         duration: (($fmt.duration // $v.duration // "0") | tonumber? // 0),
         has_any_audio: (($audios | length) > 0),
+        first_audio_lang: ($audios[0].lang // "und"),
         selected_audio: (
           reduce $want[] as $wl ([];
             if any(.[]; .lang == $wl) then .
@@ -891,7 +899,13 @@ cmd_ingest() {
         mapped_audio=$(( mapped_audio + 1 ))
       done
     elif [[ "$has_any_audio" == "true" ]]; then
-      args+=(-map 0:a:0?)
+      local first_audio_lang
+      first_audio_lang="$(printf '%s' "$meta_json" | jq -r '.first_audio_lang // "und"')"
+      if [[ -z "$first_audio_lang" || "$first_audio_lang" == "und" ]]; then
+        args+=(-map 0:a:0? "-metadata:s:a:0" "language=${req_langs[0]}")
+      else
+        args+=(-map 0:a:0?)
+      fi
       mapped_audio=1
     fi
 
@@ -906,7 +920,7 @@ cmd_ingest() {
         vf_parts+=("scale='min(${max_width},iw)':'min(${max_height},ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2")
       fi
       if [[ "$tonemap" == "sdr" && "$is_hdr" -eq 1 ]]; then
-        vf_parts+=("zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p")
+        vf_parts+=("zscale=pin=bt2020:min=bt2020nc:tin=${v_transfer}:rin=tv:p=bt2020:m=bt2020nc:t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=p=bt709:t=bt709:m=bt709:r=tv,format=yuv420p")
       else
         vf_parts+=("format=yuv420p")
       fi
@@ -982,10 +996,12 @@ cmd_ingest() {
 
     local out_dur dur_ok
     out_dur="$(ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 -- "$tmp_mp4" | head -n 1 || echo 0)"
-    dur_ok="$(jq -n --argjson s "${src_dur:-0}" --argjson o "${out_dur:-0}" '
-      if $s <= 10 then true
-      elif $o <= 0 then false
-      else ((($o - $s) | if . < 0 then -. else . end) / $s) <= 0.03 end
+    dur_ok="$(jq -n --arg s "${src_dur:-0}" --arg o "${out_dur:-0}" '
+      ($s | tonumber? // 0) as $sn |
+      ($o | tonumber? // 0) as $on |
+      if $sn <= 10 then true
+      elif $on <= 0 then false
+      else ((($on - $sn) | if . < 0 then -. else . end) / $sn) <= 0.03 end
     ')"
     if [[ "$dur_ok" != "true" ]]; then
       rm -f -- "$tmp_mp4" ${tmp_en_srt:+"$tmp_en_srt"} ${tmp_fr_srt:+"$tmp_fr_srt"}
@@ -1013,6 +1029,7 @@ cmd_ingest() {
     return 0
   fi
 
+  find "$stage_dir" -type f -name '.*.tmp.*' -delete
   local mp4_count zero_count
   mp4_count="$(count_ext "$stage_dir" mp4)"
   zero_count="$(find "$stage_dir" -type f -size 0 | wc -l | tr -d '[:space:]')"
@@ -1021,7 +1038,7 @@ cmd_ingest() {
 
   mkdir -p -- "$dest_s3"
   log_msg "ingest rsync start: $category/$dest_rel ($mp4_count mp4, bwlimit=${bwlimit}kB/s)"
-  ionice -c 3 rsync -r --inplace --remove-source-files "--bwlimit=$bwlimit" --info=progress2 -- "$stage_dir/" "$dest_s3/"
+  ionice -c 3 rsync -r --inplace --remove-source-files --exclude='.*.tmp.*' "--bwlimit=$bwlimit" --info=progress2 -- "$stage_dir/" "$dest_s3/"
   find "$stage_dir" -depth -type d -empty -delete
   log_msg "ingest finished: $category/$dest_rel (processed=$processed)"
 }

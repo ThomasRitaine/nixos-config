@@ -85,7 +85,7 @@ def _norm_user_text(raw: str) -> str:
 
 
 def match_jfa_users(query: str, users: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Match an enabled jfa-go user by accent-insensitive exact name/label, then tokens/prefix."""
+    """Match an enabled jfa-go user by accent-insensitive exact name/label, then tokens/prefix (>=3 chars)."""
     q = _norm_user_text(query)
     if len(q) < 2:
         return []
@@ -98,6 +98,8 @@ def match_jfa_users(query: str, users: list[dict[str, Any]]) -> list[dict[str, A
     ]
     if exact:
         return exact
+    if len(q) < 3:
+        return []
     q_tokens = set(q.split())
     partial: list[dict[str, Any]] = []
     for u in enabled:
@@ -303,7 +305,10 @@ class ReqService:
                 for raw in str(mi.get("subtitles") or "").split("/"):
                     if raw.strip():
                         sub_langs.add(normalize_lang(raw))
-            jf = self.jellyfin.find_by_provider_id("movie", "Tmdb", str(ext_id))
+            try:
+                jf = self.jellyfin.find_by_provider_id("movie", "Tmdb", str(ext_id))
+            except Exception:
+                jf = None
         else:
             item = self.sonarr.get_series_by_tvdb(ext_id)
             if item:
@@ -315,7 +320,22 @@ class ReqService:
                 has_file = int(stats.get("episodeFileCount") or 0) > 0
                 orig_obj = item.get("originalLanguage") or {}
                 orig_lang = normalize_lang(orig_obj.get("name") if isinstance(orig_obj, dict) else str(orig_obj))
-            jf = self.jellyfin.find_by_provider_id("series", "Tvdb", str(ext_id))
+                if has_file:
+                    try:
+                        for ef in self.sonarr.get_episode_files(arr_id)[:10]:
+                            mi = ef.get("mediaInfo") or {}
+                            for raw in str(mi.get("audioLanguages") or "").split("/"):
+                                if raw.strip():
+                                    audio_langs.add(normalize_lang(raw))
+                            for raw in str(mi.get("subtitles") or "").split("/"):
+                                if raw.strip():
+                                    sub_langs.add(normalize_lang(raw))
+                    except Exception:
+                        pass
+            try:
+                jf = self.jellyfin.find_by_provider_id("series", "Tvdb", str(ext_id))
+            except Exception:
+                jf = None
 
         if jf:
             exists = True
@@ -393,13 +413,20 @@ class ReqService:
             is_anime = str(item.get("seriesType") or "").lower() == "anime"
             runtime_min = int(item.get("runtime") or (24 if is_anime else 45))
             season_ep_count = 10
-            if season_number is not None:
-                for s in item.get("seasons") or []:
-                    if int(s.get("seasonNumber") or 0) == season_number:
-                        cnt = int(((s.get("statistics") or {}).get("totalEpisodeCount")) or 0)
-                        if cnt > 0:
-                            season_ep_count = cnt
-                        break
+            if season_number is None:
+                non_special = [
+                    s for s in (item.get("seasons") or []) if int(s.get("seasonNumber") or 0) > 0
+                ]
+                if len(non_special) == 1:
+                    season_number = int(non_special[0]["seasonNumber"])
+                else:
+                    raise ValueError("season_number is required for multi-season series")
+            for s in item.get("seasons") or []:
+                if int(s.get("seasonNumber") or 0) == season_number:
+                    cnt = int(((s.get("statistics") or {}).get("totalEpisodeCount")) or 0)
+                    if cnt > 0:
+                        season_ep_count = cnt
+                    break
             raw_releases = self.sonarr.get_releases(arr_id, season_number=season_number)
 
         scored = score_releases(
@@ -512,7 +539,17 @@ class ReqService:
         user = self.db.get_user(requester_id)
         user_label = user["name"] if user else requester_id
 
-        if row["requires_approval"]:
+        requires_approval = bool(row["requires_approval"])
+        if not requires_approval and row["media_type"] == "series" and row["season_number"] is not None:
+            recent_seasons = self.db.count_recent_user_seasons(
+                requester_id,
+                row["media_type"],
+                int(row["external_id"]),
+            )
+            if len(recent_seasons | {int(row["season_number"])}) > 3:
+                requires_approval = True
+
+        if requires_approval:
             req = self.db.create_request(
                 requester_id=requester_id,
                 media_type=row["media_type"],
@@ -617,6 +654,14 @@ class ReqService:
             except Exception as exc:
                 self.db.update_request(req_id, status="failed", error=str(exc))
                 self.ntfy.notify_alert("Cinemistou Approved Grab Failed", f"{req['title']}: {exc}")
+                yr = f" ({req['year']})" if req.get("year") else ""
+                for sub in req.get("subscribers") or []:
+                    self.db.enqueue_notification(
+                        sub,
+                        f"Désolé, impossible de lancer le téléchargement de {req['title']}{yr} après approbation. Thomas a été prévenu.",
+                        request_id=req_id,
+                        kind="failed",
+                    )
                 return {"ok": False, "error": str(exc), "request_id": req_id}
         else:
             yr = f" ({req['year']})" if req.get("year") else ""
@@ -632,7 +677,8 @@ class ReqService:
 
     def _status(self, params: dict[str, Any]) -> list[dict[str, Any]]:
         req_id = params.get("request_id")
-        requester_id = params.get("requester_id")
+        raw_req = params.get("requester_id")
+        requester_id = normalize_phone_id(str(raw_req)) if raw_req and raw_req != "admin" else raw_req
         if req_id is not None:
             item = self.db.get_request(int(req_id))
             if not item:
@@ -775,20 +821,7 @@ class ReqService:
         sess = self.db.get_onboarding_session(uid)
         low = text.lower()
         if low in ("recommencer", "reset", "annuler"):
-            self.db.upsert_onboarding_session(
-                uid,
-                now=now,
-                state="awaiting_email",
-                pending_email=None,
-                matched_jf_id=None,
-                matched_jf_name=None,
-                needs_jfa_update=0,
-                otp_hash=None,
-                otp_expires_at=None,
-                otp_attempts=0,
-                resend_count=0,
-                last_otp_sent_at=None,
-            )
+            self.db.reset_onboarding_state_preserving_limits(uid, state="awaiting_email", now=now)
             return {
                 "verified": False,
                 "reply": "D'accord, on recommence ! Quelle est ton adresse e-mail Cinemistou ?",
@@ -835,6 +868,21 @@ class ReqService:
                         "verified": False,
                         "reply": "Ce compte Cinemistou est déjà lié à un autre numéro WhatsApp. Vois directement avec Thomas si tu as changé de numéro.",
                     }
+                resends = int(sess.get("resend_count") or 0)
+                last_sent = sess.get("last_otp_sent_at")
+                if last_sent is not None:
+                    if resends >= OTP_MAX_RESENDS:
+                        return {
+                            "verified": False,
+                            "reply": "Tu as atteint la limite d'envois de code pour aujourd'hui. Réessaie demain ou vois avec Thomas.",
+                        }
+                    if (now - int(last_sent)) < OTP_RESEND_COOLDOWN_SEC:
+                        wait_sec = OTP_RESEND_COOLDOWN_SEC - (now - int(last_sent))
+                        return {
+                            "verified": False,
+                            "reply": f"Patiente encore {wait_sec}s avant de demander un nouveau code.",
+                        }
+                next_resends = (resends + 1) if last_sent is not None else resends
                 code = f"{secrets.randbelow(1_000_000):06d}"
                 try:
                     self.mailer.send_otp(email, code, str(match["name"]))
@@ -856,7 +904,7 @@ class ReqService:
                     otp_hash=sha256_hex(code),
                     otp_expires_at=now + OTP_TTL_SEC,
                     otp_attempts=0,
-                    resend_count=0,
+                    resend_count=next_resends,
                     last_otp_sent_at=now,
                 )
                 return {
@@ -946,6 +994,21 @@ class ReqService:
                     ),
                 }
 
+            resends = int(sess.get("resend_count") or 0)
+            last_sent = sess.get("last_otp_sent_at")
+            if last_sent is not None:
+                if resends >= OTP_MAX_RESENDS:
+                    return {
+                        "verified": False,
+                        "reply": "Tu as atteint la limite d'envois de code pour aujourd'hui. Réessaie demain ou vois avec Thomas.",
+                    }
+                if (now - int(last_sent)) < OTP_RESEND_COOLDOWN_SEC:
+                    wait_sec = OTP_RESEND_COOLDOWN_SEC - (now - int(last_sent))
+                    return {
+                        "verified": False,
+                        "reply": f"Patiente encore {wait_sec}s avant de demander un nouveau code.",
+                    }
+            next_resends = (resends + 1) if last_sent is not None else resends
             needs_upd = 0 if existing_email == pending_email else 1
             code = f"{secrets.randbelow(1_000_000):06d}"
             try:
@@ -967,7 +1030,7 @@ class ReqService:
                 otp_hash=sha256_hex(code),
                 otp_expires_at=now + OTP_TTL_SEC,
                 otp_attempts=0,
-                resend_count=0,
+                resend_count=next_resends,
                 last_otp_sent_at=now,
             )
             return {
@@ -1038,7 +1101,7 @@ class ReqService:
             if not expected_hash or not hmac.compare_digest(sha256_hex(code), expected_hash):
                 attempts = int(sess.get("otp_attempts") or 0) + 1
                 if attempts >= OTP_MAX_ATTEMPTS:
-                    self.db.delete_onboarding_session(uid)
+                    self.db.reset_onboarding_state_preserving_limits(uid, state="awaiting_email", now=now)
                     return {
                         "verified": False,
                         "reply": "Trop d'essais incorrects. Renvoie un message pour recommencer.",
@@ -1052,7 +1115,7 @@ class ReqService:
 
             # Guard against concurrent link of the same Jellyfin account.
             if self.db.get_user_by_jellyfin_id(jf_id):
-                self.db.delete_onboarding_session(uid)
+                self.db.reset_onboarding_state_preserving_limits(uid, state="awaiting_email", now=now)
                 return {
                     "verified": False,
                     "reply": "Ce compte Cinemistou vient déjà d'être lié à un autre numéro WhatsApp. Vois avec Thomas si besoin.",

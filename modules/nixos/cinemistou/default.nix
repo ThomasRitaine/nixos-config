@@ -13,7 +13,7 @@ let
     pkgs.rsync
     pkgs.util-linux
     pkgs.ffmpeg-headless
-    pkgs.libarchive
+    pkgs.unar
     pkgs.jq
   ];
 

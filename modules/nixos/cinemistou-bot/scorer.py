@@ -47,13 +47,14 @@ _RE_VF2 = _tok(r"VF2|FR2")
 _RE_VFI = _tok(r"VFI")
 _RE_VOF = _tok(r"VOF")
 _RE_VFB = _tok(r"VFB")
-_RE_VFQ = _tok(r"VFQ|VF")
+_RE_VFQ = _tok(r"VFQ")
+_RE_VF_GENERIC = _tok(r"VF")
 _RE_VQ = _tok(r"VQ|VOQ")
 _RE_VOSTFR = _tok(r"VOSTFR|SUBFRENCH|VOST")
 _RE_FRENCH_GENERIC = _tok(r"FRENCH|FRA|FRE")
 _RE_MULTI = _tok(r"MULTI|DUAL(?:[\s._-]?AUDIO)?")
 _RE_FULL_SEASON = _tok(r"S\d{1,2}(?:[\s._-]*(?:COMPLETE|INTEGRALE))?|COMPLETE|INTEGRALE")
-_RE_EPISODE = _tok(r"S\d{1,2}E\d{1,3}")
+_RE_EPISODE = _tok(r"S\d{1,2}[\s._-]?E\d{1,3}")
 
 _GIB = 1024.0 ** 3
 _MIB = 1024.0 ** 2
@@ -162,13 +163,14 @@ def classify_audio(
     has_vof = bool(_RE_VOF.search(title))
     has_vfb = bool(_RE_VFB.search(title))
     has_vfq = bool(_RE_VFQ.search(title))
+    has_vf_generic = bool(_RE_VF_GENERIC.search(title))
     has_vq = bool(_RE_VQ.search(title))
     has_vostfr = bool(_RE_VOSTFR.search(title))
     has_fr_generic = bool(_RE_FRENCH_GENERIC.search(title))
     has_multi = bool(_RE_MULTI.search(title))
 
     explicit_fr = any(
-        (has_vff, has_vf2, has_vfi, has_vof, has_vfb, has_vfq, has_vq, has_fr_generic)
+        (has_vff, has_vf2, has_vfi, has_vof, has_vfb, has_vfq, has_vf_generic, has_vq, has_fr_generic)
     )
     arr_langs = _arr_languages(release)
     orig_norm = normalize_lang(original_lang)
@@ -316,6 +318,11 @@ def score_releases(
         raise ValueError(f"Unsupported requested_lang: {requested_lang}")
 
     indexer_map = indexer_map or {}
+    indexer_by_name = {
+        re.sub(r"\s*\(prowlarr\)\s*$", "", str(v.get("name") or ""), flags=re.IGNORECASE).strip().lower(): v
+        for v in indexer_map.values()
+        if v.get("name")
+    }
     orig_norm = normalize_lang(original_lang)
     fr_orig = orig_norm == "fra"
 
@@ -416,8 +423,24 @@ def score_releases(
                 bump("size_out_of_range")
                 continue
 
-        idx_id = int(rel.get("indexerId") or 0)
-        idx_meta = indexer_map.get(idx_id) or {}
+        # Resolve Prowlarr indexer metadata reliably across Radarr/Sonarr's independent indexerId space.
+        idx_meta: dict[str, Any] = {}
+        dl_url = str(rel.get("downloadUrl") or "")
+        m_prow = re.search(r"/(\d+)/download\b", dl_url)
+        if m_prow:
+            idx_meta = indexer_map.get(int(m_prow.group(1))) or {}
+        if not idx_meta:
+            rel_idx_name = re.sub(
+                r"\s*\(prowlarr\)\s*$",
+                "",
+                str(rel.get("indexer") or ""),
+                flags=re.IGNORECASE,
+            ).strip().lower()
+            if rel_idx_name:
+                idx_meta = indexer_by_name.get(rel_idx_name) or {}
+        idx_id = int(m_prow.group(1)) if m_prow else int(rel.get("indexerId") or 0)
+        if not idx_meta and not m_prow and not rel.get("indexer"):
+            idx_meta = indexer_map.get(idx_id) or {}
         is_fr_idx = bool(idx_meta.get("is_french", False))
 
         audio = classify_audio(

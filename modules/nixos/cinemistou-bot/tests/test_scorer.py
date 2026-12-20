@@ -248,6 +248,70 @@ class TestScorer(unittest.TestCase):
         )
         self.assertTrue(big["candidates"][0]["requires_approval"])
 
+    def test_prowlarr_indexer_id_resolved_from_url_and_name_not_colliding_arr_id(self) -> None:
+        # Radarr indexerId=28 collides with non-French SkTorrent in INDEXERS,
+        # while downloadUrl points to Prowlarr indexer 26 (C411, French).
+        rel_url = {
+            "guid": "guid-url",
+            "title": "Dune.2021.MULTI.1080p.WEB-DL.x264",
+            "indexerId": 28,
+            "indexer": "Unknown Mirror (Prowlarr)",
+            "protocol": "torrent",
+            "size": int(3.8 * GIB),
+            "seeders": 30,
+            "leechers": 1,
+            "languages": [],
+            "fullSeason": False,
+            "downloadUrl": "http://prowlarr:9696/26/download?apikey=x",
+        }
+        # Missing Prowlarr URL match falls back to stripping "(Prowlarr)" from indexer name.
+        rel_name = {
+            **rel_url,
+            "guid": "guid-name",
+            "indexer": "TR4KER (Prowlarr)",
+            "downloadUrl": "http://prowlarr:9696/dl/opaque",
+        }
+        res = score_releases(
+            [rel_url, rel_name],
+            media_type="movie",
+            original_lang="eng",
+            requested_lang="french",
+            runtime_min=155,
+            indexer_map=INDEXERS,
+        )
+        self.assertEqual(res["total_matched"], 2)
+
+    def test_plain_vf_not_penalized_as_vfq_and_spaced_episode_not_full_season(self) -> None:
+        releases = [
+            _rel("Film.2024.MULTI.VF.1080p.WEB-DL.x264", size_gb=3.5, seeders=30, indexer_id=26),
+            _rel("Film.2024.MULTI.VFQ.1080p.WEB-DL.x264", size_gb=3.5, seeders=30, indexer_id=26),
+        ]
+        res = score_releases(
+            releases,
+            media_type="movie",
+            original_lang="eng",
+            requested_lang="french",
+            runtime_min=110,
+            indexer_map=INDEXERS,
+        )
+        self.assertEqual(res["candidates"][0]["title_clean"], "Film.2024.MULTI.VF.1080p.WEB-DL.x264")
+        self.assertEqual(res["candidates"][0]["audio_class"], "multi")
+        self.assertEqual(res["candidates"][1]["audio_class"], "multi_vfq")
+        self.assertGreater(res["candidates"][0]["score"], res["candidates"][1]["score"])
+
+        ep_res = score_releases(
+            [_rel("Show.S01.E01.MULTI.VFF.1080p.WEB-DL.x264", size_gb=1.2, seeders=30, indexer_id=26, full_season=False)],
+            media_type="series",
+            original_lang="eng",
+            requested_lang="french",
+            runtime_min=45,
+            want_full_season=True,
+            seasons_requested=1,
+            season_episode_count=10,
+            indexer_map=INDEXERS,
+        )
+        self.assertFalse(ep_res["candidates"][0]["full_season"])
+
 
 if __name__ == "__main__":
     unittest.main()
