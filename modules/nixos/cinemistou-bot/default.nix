@@ -92,7 +92,6 @@ in
     extraGroups = [ "cinemistou-req" ];
     home = "/var/lib/cinemistou-bot/home";
     createHome = true;
-    shell = pkgs.nologin;
   };
 
   users.users.thomas.extraGroups = [ "cinemistou-req" ];
