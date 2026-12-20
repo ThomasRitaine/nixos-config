@@ -270,6 +270,24 @@ def _program_matches_terms(prog: dict[str, Any], terms: list[str], fallback_toke
     return False
 
 
+_PLACEHOLDER_OVERVIEWS = (
+    "family argument avoider",
+    "where insomniacs unite",
+    "coffee not included",
+)
+
+
+def _is_placeholder_epg(prog: dict[str, Any], channel_name: str = "") -> bool:
+    overview = _norm_user_text(str(prog.get("Overview") or ""))
+    if any(marker in overview for marker in _PLACEHOLDER_OVERVIEWS):
+        return True
+    title = _norm_user_text(str(prog.get("Name") or ""))
+    ch = _norm_user_text(channel_name or str(prog.get("ChannelName") or ""))
+    if title and ch and title == ch and (not overview or "courtesy of" in overview):
+        return True
+    return False
+
+
 def _program_matches_category(prog: dict[str, Any], category: str) -> bool:
     if category == "all":
         return True
@@ -515,7 +533,27 @@ class ReqService:
             exact = [r for r in results if r.get("year") == y]
             if exact:
                 results = exact
-        return results[:8]
+        results = results[:8]
+        jf_available = self.jellyfin.is_configured()
+        for r in results:
+            jf_hit = None
+            if jf_available and r.get("external_id"):
+                provider = "Tmdb" if r["media_type"] == "movie" else "Tvdb"
+                try:
+                    jf_hit = self.jellyfin.find_by_provider_id(
+                        r["media_type"],
+                        provider,
+                        str(r["external_id"]),
+                        include_episode_streams=False,
+                    )
+                except Exception:
+                    jf_available = False
+                    jf_hit = None
+            r["on_cinemistou"] = bool(jf_hit)
+            r["cinemistou_url"] = str((jf_hit or {}).get("cinemistou_url") or "")
+            if jf_hit:
+                r["has_file"] = True
+        return results
 
     def _check_library(self, params: dict[str, Any]) -> dict[str, Any]:
         media_type = str(params.get("media_type") or "").lower()
@@ -585,6 +623,7 @@ class ReqService:
         if jf:
             exists = True
             has_file = True
+            title = title or sanitize_title(str(jf.get("name") or ""))
             for lang in jf.get("audio_languages") or []:
                 audio_langs.add(normalize_lang(lang))
             for lang in jf.get("subtitle_languages") or []:
@@ -600,6 +639,8 @@ class ReqService:
             "original_language": orig_lang,
             "exists": exists,
             "has_file": has_file,
+            "jellyfin_id": str((jf or {}).get("id") or ""),
+            "cinemistou_url": str((jf or {}).get("cinemistou_url") or ""),
             "audio_languages": sorted(audio_langs),
             "subtitle_languages": sorted(sub_langs),
             "needs_multi_upgrade": bool(has_file and orig_lang != "fra" and not has_fr),
@@ -936,24 +977,42 @@ class ReqService:
                 requester_id=None if requester_id in (None, "admin") else str(requester_id),
                 limit=int(params.get("limit") or 20),
             )
-        return [
-            {
-                "id": r["id"],
-                "media_type": r["media_type"],
-                "title": r["title"],
-                "year": r["year"],
-                "season_number": r["season_number"],
-                "requested_lang": r["requested_lang"],
-                "status": r["status"],
-                "size_gb": r["candidate"].get("size_gb"),
-                "audio_class": r["candidate"].get("audio_class"),
-                "needs_downscale": bool(r["candidate"].get("needs_downscale")),
-                "error": r["error"],
-                "created_at": r["created_at"],
-                "updated_at": r["updated_at"],
-            }
-            for r in items
-        ]
+        jf_available = self.jellyfin.is_configured()
+        out: list[dict[str, Any]] = []
+        for r in items:
+            watch_url = ""
+            if r["status"] == "ready" and r.get("external_id") and jf_available:
+                provider = "Tmdb" if r["media_type"] == "movie" else "Tvdb"
+                try:
+                    jf_hit = self.jellyfin.find_by_provider_id(
+                        r["media_type"],
+                        provider,
+                        str(r["external_id"]),
+                        include_episode_streams=False,
+                    )
+                    watch_url = str((jf_hit or {}).get("cinemistou_url") or "")
+                except Exception:
+                    jf_available = False
+                    watch_url = ""
+            out.append(
+                {
+                    "id": r["id"],
+                    "media_type": r["media_type"],
+                    "title": r["title"],
+                    "year": r["year"],
+                    "season_number": r["season_number"],
+                    "requested_lang": r["requested_lang"],
+                    "status": r["status"],
+                    "cinemistou_url": watch_url,
+                    "size_gb": r["candidate"].get("size_gb"),
+                    "audio_class": r["candidate"].get("audio_class"),
+                    "needs_downscale": bool(r["candidate"].get("needs_downscale")),
+                    "error": r["error"],
+                    "created_at": r["created_at"],
+                    "updated_at": r["updated_at"],
+                }
+            )
+        return out
 
     def _users_list(self, _: dict[str, Any]) -> list[dict[str, Any]]:
         return self.db.list_users()
@@ -973,12 +1032,14 @@ class ReqService:
         return {"removed": self.db.remove_user(user_id)}
 
     def _format_channel_entry(self, ch: dict[str, Any]) -> dict[str, Any]:
+        ch_name = str(ch.get("Name") or "")
         entry: dict[str, Any] = {
             "channel_number": sanitize_title(str(ch.get("Number") or ch.get("ChannelNumber") or ""), 16),
-            "channel_name": sanitize_title(str(ch.get("Name") or ""), 80),
+            "channel_name": sanitize_title(ch_name, 80),
+            "cinemistou_url": self.jellyfin.item_url(ch.get("Id")) if ch.get("Id") else "",
         }
         cur = ch.get("CurrentProgram")
-        if isinstance(cur, dict) and cur.get("Name"):
+        if isinstance(cur, dict) and cur.get("Name") and not _is_placeholder_epg(cur, ch_name):
             st = _parse_iso_utc(cur.get("StartDate"))
             en = _parse_iso_utc(cur.get("EndDate"))
             entry["current_program"] = {
@@ -1005,6 +1066,7 @@ class ReqService:
         return {
             "ok": True,
             "current_time_paris": _fmt_paris_dt(now_utc),
+            "channels_url": self.jellyfin.live_tv_channels_url(),
             "total_channels": len(all_channels),
             "matched_channels": len(matched),
             "channels": [self._format_channel_entry(ch) for ch in matched[:limit]],
@@ -1080,6 +1142,7 @@ class ReqService:
                     "query": sanitize_title(query, 80),
                     "channel": sanitize_title(channel_query, 64),
                     "note": "channel_not_found",
+                    "guide_url": self.jellyfin.live_tv_guide_url(),
                     "programs": [],
                     "available_channels": [
                         {
@@ -1106,7 +1169,11 @@ class ReqService:
                 raw_items.append(it)
 
         def _in_window_and_filters(prog: dict[str, Any]) -> bool:
-            if allowed_ch_set is not None and str(prog.get("ChannelId") or "") not in allowed_ch_set:
+            cid = str(prog.get("ChannelId") or "")
+            if allowed_ch_set is not None and cid not in allowed_ch_set:
+                return False
+            ch_name = str((ch_by_id.get(cid) or {}).get("Name") or prog.get("ChannelName") or "")
+            if _is_placeholder_epg(prog, ch_name):
                 return False
             st = _parse_iso_utc(prog.get("StartDate"))
             en = _parse_iso_utc(prog.get("EndDate"))
@@ -1238,6 +1305,8 @@ class ReqService:
                 ch_meta.get("Number") or ch_meta.get("ChannelNumber") or prog.get("ChannelNumber") or ""
             ).strip()
             ch_name = str(ch_meta.get("Name") or prog.get("ChannelName") or "").strip()
+            if _is_placeholder_epg(prog, ch_name):
+                continue
             sort_ch = (0, int(ch_num), _norm_user_text(ch_name)) if ch_num.isdigit() else (1, 0, _norm_user_text(ch_name))
             is_prime = bool((prime_floor <= st < prime_ceil) or (st <= prime_target < en))
             deduped.append(
@@ -1250,6 +1319,7 @@ class ReqService:
                         "episode_title": sanitize_title(str(prog.get("EpisodeTitle") or ""), 100),
                         "channel_number": sanitize_title(ch_num, 16),
                         "channel_name": sanitize_title(ch_name, 80),
+                        "cinemistou_url": self.jellyfin.item_url(cid) if cid else "",
                         "start_paris": _fmt_paris_dt(st),
                         "end_paris": _fmt_paris_short(en),
                         "is_airing": bool(st <= now_utc < en),
@@ -1271,6 +1341,7 @@ class ReqService:
             "window_start_paris": _fmt_paris_dt(win_start_utc),
             "window_end_paris": _fmt_paris_dt(win_end_utc),
             "guide_end_paris": _fmt_paris_dt(guide_end_utc),
+            "guide_url": self.jellyfin.live_tv_guide_url(),
             "when": when,
             "category": category,
             "query": sanitize_title(query, 80),

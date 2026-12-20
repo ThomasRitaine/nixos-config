@@ -17,6 +17,7 @@ BOT_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BOT_DIR))
 
 import req_cli  # noqa: E402
+from adapters.whatsapp_cloud import format_for_whatsapp  # noqa: E402
 from clients import JellyfinClient, SecretLoader  # noqa: E402
 from db import StateDB  # noqa: E402
 from reqd import ReqService, _fmt_paris_dt, _parse_iso_utc  # noqa: E402
@@ -145,6 +146,52 @@ class TestJellyfinAuthAndClient(unittest.TestCase):
                 jf = JellyfinClient(mock.Mock(), SecretLoader(Path(tmpdir)))
                 self.assertFalse(jf.is_configured())
 
+    def test_item_and_livetv_urls_cache_server_id_and_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            resolver = mock.Mock()
+            resolver.get_ip.return_value = "172.18.0.5"
+            jf = JellyfinClient(resolver, SecretLoader(Path(tmpdir)))
+            with mock.patch("clients._http_json", return_value={"Id": "srv-123"}) as http_mock:
+                self.assertEqual(
+                    jf.item_url("item-abc"),
+                    "https://cinemistou.com/web/#/details?id=item-abc&serverId=srv-123",
+                )
+                self.assertEqual(
+                    jf.live_tv_guide_url(),
+                    "https://cinemistou.com/web/#/livetv?tab=1&serverId=srv-123",
+                )
+                self.assertEqual(
+                    jf.live_tv_channels_url(),
+                    "https://cinemistou.com/web/#/livetv?tab=2&serverId=srv-123",
+                )
+                self.assertEqual(http_mock.call_count, 1)
+            self.assertEqual(jf.item_url(""), "")
+
+            # Graceful fallback without serverId when /System/Info/Public fails.
+            jf2 = JellyfinClient(resolver, SecretLoader(Path(tmpdir)))
+            with mock.patch("clients._http_json", side_effect=urllib.error.URLError("down")):
+                self.assertEqual(
+                    jf2.item_url("item-xyz"),
+                    "https://cinemistou.com/web/#/details?id=item-xyz",
+                )
+                self.assertEqual(
+                    jf2.live_tv_guide_url(),
+                    "https://cinemistou.com/web/#/livetv?tab=1",
+                )
+            # RuntimeError / JSONDecodeError and empty Id keep previously cached valid serverId.
+            resolver.reset_mock()
+            with mock.patch("clients._http_json", return_value={"Id": "srv-keep"}):
+                self.assertEqual(jf2.get_server_id(force_refresh=True), "srv-keep")
+            with mock.patch("clients._http_json", return_value={"Id": ""}):
+                self.assertEqual(jf2.get_server_id(force_refresh=True), "srv-keep")
+            with mock.patch("clients._http_json", side_effect=RuntimeError("no ip")):
+                self.assertEqual(jf2.get_server_id(force_refresh=True), "srv-keep")
+            resolver.invalidate.assert_not_called()
+            self.assertEqual(
+                format_for_whatsapp("Disponible ici : https://cinemistou.com/web/#/details?id=abc123&serverId=5b221a2f"),
+                "Disponible ici : https://cinemistou.com/web/#/details?id=abc123&serverId=5b221a2f",
+            )
+
 
 class TestLiveTvServiceAndCli(unittest.TestCase):
     def setUp(self) -> None:
@@ -154,6 +201,9 @@ class TestLiveTvServiceAndCli(unittest.TestCase):
         self.now_ts = int(datetime.datetime(2026, 12, 20, 17, 30, tzinfo=datetime.timezone.utc).timestamp())
         self.jf = mock.Mock()
         self.jf.is_configured.return_value = True
+        self.jf.item_url.side_effect = lambda cid: f"https://cinemistou.com/web/#/details?id={cid}&serverId=srv1" if cid else ""
+        self.jf.live_tv_guide_url.return_value = "https://cinemistou.com/web/#/livetv?tab=1&serverId=srv1"
+        self.jf.live_tv_channels_url.return_value = "https://cinemistou.com/web/#/livetv?tab=2&serverId=srv1"
         self.jf.get_live_tv_guide_info.return_value = {
             "StartDate": "2026-12-20T00:00:00.0000000Z",
             "EndDate": "2026-12-26T23:59:59.0000000Z",
@@ -344,6 +394,159 @@ class TestLiveTvServiceAndCli(unittest.TestCase):
         with mock.patch("sys.stderr", io.StringIO()):
             err_ch = self.svc._live_tv_channels({})
         self.assertEqual(err_ch, {"ok": False, "error": "jellyfin_unavailable", "channels": []})
+
+    def test_lookup_check_library_status_and_placeholder_filtering(self) -> None:
+        # 1. _lookup enriches items with on_cinemistou + cinemistou_url (include_episode_streams=False).
+        self.svc.radarr = mock.Mock()
+        self.svc.radarr.lookup.return_value = [
+            {"tmdbId": 19995, "imdbId": "tt0499549", "title": "Avatar", "year": 2009, "originalLanguage": {"name": "English"}, "runtime": 162, "status": "released"},
+            {"tmdbId": 83533, "imdbId": "tt1757678", "title": "Avatar: Fire and Ash", "year": 2025, "originalLanguage": {"name": "English"}, "runtime": 198, "status": "released"},
+        ]
+        self.jf.find_by_provider_id.side_effect = lambda mtype, prov, eid, **_kw: (
+            {"id": "jf-avatar", "name": "Avatar", "cinemistou_url": "https://cinemistou.com/web/#/details?id=jf-avatar&serverId=srv1", "audio_languages": ["eng", "fra"], "subtitle_languages": []}
+            if eid == "19995"
+            else None
+        )
+        hits = self.svc._lookup({"media_type": "movie", "query": "Avatar"})
+        self.assertTrue(hits[0]["on_cinemistou"])
+        self.assertTrue(hits[0]["has_file"])
+        self.assertEqual(hits[0]["cinemistou_url"], "https://cinemistou.com/web/#/details?id=jf-avatar&serverId=srv1")
+        self.assertFalse(hits[1]["on_cinemistou"])
+        self.assertEqual(hits[1]["cinemistou_url"], "")
+        for call in self.jf.find_by_provider_id.call_args_list:
+            self.assertFalse(call.kwargs.get("include_episode_streams", True))
+
+        # 2. _check_library falls back to Jellyfin name and exposes cinemistou_url.
+        self.svc.radarr.get_movie_by_tmdb.return_value = None
+        lib = self.svc._check_library({"media_type": "movie", "external_id": 19995})
+        self.assertTrue(lib["exists"])
+        self.assertEqual(lib["title"], "Avatar")
+        self.assertEqual(lib["jellyfin_id"], "jf-avatar")
+        self.assertEqual(lib["cinemistou_url"], "https://cinemistou.com/web/#/details?id=jf-avatar&serverId=srv1")
+
+        # 3. _status includes cinemistou_url only for ready requests.
+        r_ready = self.db.create_request(
+            requester_id="+33611112222",
+            media_type="movie",
+            external_id=19995,
+            arr_id=1,
+            title="Avatar",
+            year=2009,
+            original_lang="eng",
+            requested_lang="french",
+            season_number=None,
+            status="ready",
+            candidate={},
+        )
+        r_dl = self.db.create_request(
+            requester_id="+33611112222",
+            media_type="movie",
+            external_id=83533,
+            arr_id=2,
+            title="Avatar: Fire and Ash",
+            year=2025,
+            original_lang="eng",
+            requested_lang="french",
+            season_number=None,
+            status="downloading",
+            candidate={},
+        )
+        statuses = {s["id"]: s for s in self.svc._status({"requester_id": "+33611112222"})}
+        self.assertEqual(statuses[r_ready["id"]]["cinemistou_url"], "https://cinemistou.com/web/#/details?id=jf-avatar&serverId=srv1")
+        self.assertEqual(statuses[r_dl["id"]]["cinemistou_url"], "")
+
+        # 4. Placeholder EPG entries are filtered out and direct Live TV URLs are returned.
+        self.jf.get_live_tv_channels.return_value = list(SAMPLE_CHANNELS) + [
+            {
+                "Id": "ch_dazn",
+                "Name": "FR: DAZN 1",
+                "Number": "15747",
+                "CurrentProgram": {
+                    "Name": "FR: DAZN 1",
+                    "StartDate": "2026-12-20T20:00:00.0000000Z",
+                    "EndDate": "2026-12-21T00:00:00.0000000Z",
+                    "Overview": "Family Argument Avoider - Courtesy of FR: DAZN 1",
+                },
+            }
+        ]
+        ch_res = self.svc._live_tv_channels({"query": "dazn"})
+        self.assertEqual(ch_res["channels_url"], "https://cinemistou.com/web/#/livetv?tab=2&serverId=srv1")
+        self.assertEqual(ch_res["channels"][0]["cinemistou_url"], "https://cinemistou.com/web/#/details?id=ch_dazn&serverId=srv1")
+        self.assertNotIn("current_program", ch_res["channels"][0])
+
+        self.jf.get_live_tv_programs.return_value = [
+            {
+                "Id": "p_ph1",
+                "Name": "FR: DAZN 1",
+                "ChannelId": "ch_dazn",
+                "StartDate": "2026-12-20T20:00:00.0000000Z",
+                "EndDate": "2026-12-21T00:00:00.0000000Z",
+                "Overview": "Family Argument Avoider - Courtesy of FR: DAZN 1",
+            },
+            {
+                "Id": "p_real",
+                "Name": "Wonka",
+                "ChannelId": "ch_tf1",
+                "StartDate": "2026-12-20T20:10:00.0000000Z",
+                "EndDate": "2026-12-20T22:15:00.0000000Z",
+                "Overview": "Un film familial",
+            },
+        ]
+        guide_res = self.svc._live_tv_guide({"when": "tonight"})
+        self.assertEqual(guide_res["guide_url"], "https://cinemistou.com/web/#/livetv?tab=1&serverId=srv1")
+        self.assertEqual([p["title"] for p in guide_res["programs"]], ["Wonka"])
+        self.assertEqual(guide_res["programs"][0]["cinemistou_url"], "https://cinemistou.com/web/#/details?id=ch_tf1&serverId=srv1")
+
+        # 5. >=5 placeholder /Items hits must NOT starve the /LiveTv/Programs fallback.
+        self.jf.search_live_tv_programs_items.return_value = [
+            {
+                "Id": f"p_ph_{i}",
+                "Name": "FR: DAZN 1",
+                "ChannelId": "ch_dazn",
+                "StartDate": f"2026-12-21T0{i}:00:00.0000000Z",
+                "EndDate": f"2026-12-21T0{i+1}:00:00.0000000Z",
+                "Overview": "Family Argument Avoider - Courtesy of FR: DAZN 1",
+            }
+            for i in range(6)
+        ]
+        self.jf.get_live_tv_programs.return_value = [
+            {
+                "Id": "p_dazn_real",
+                "Name": "Ligue 1 : Multiplex",
+                "ChannelId": "ch_dazn",
+                "StartDate": "2026-12-21T19:00:00.0000000Z",
+                "EndDate": "2026-12-21T21:00:00.0000000Z",
+                "Overview": "Direct Ligue 1",
+            }
+        ]
+        dazn_res = self.svc._live_tv_guide({"query": "ligue 1"})
+        self.assertEqual([p["title"] for p in dazn_res["programs"]], ["Ligue 1 : Multiplex"])
+
+        # 6. _lookup and _status short-circuit after the first Jellyfin error.
+        self.jf.find_by_provider_id.reset_mock()
+        self.jf.find_by_provider_id.side_effect = RuntimeError("jf timeout")
+        err_hits = self.svc._lookup({"media_type": "movie", "query": "Avatar"})
+        self.assertEqual(self.jf.find_by_provider_id.call_count, 1)
+        self.assertFalse(err_hits[0]["on_cinemistou"])
+        self.assertFalse(err_hits[1]["on_cinemistou"])
+
+        self.db.create_request(
+            requester_id="+33611112222",
+            media_type="movie",
+            external_id=555,
+            arr_id=3,
+            title="Another Ready",
+            year=2023,
+            original_lang="eng",
+            requested_lang="original",
+            season_number=None,
+            status="ready",
+            candidate={},
+        )
+        self.jf.find_by_provider_id.reset_mock()
+        st_err = self.svc._status({"requester_id": "+33611112222"})
+        self.assertEqual(self.jf.find_by_provider_id.call_count, 1)
+        self.assertTrue(all(s["cinemistou_url"] == "" for s in st_err))
 
     def test_req_cli_tv_commands_dispatch(self) -> None:
         out = io.StringIO()

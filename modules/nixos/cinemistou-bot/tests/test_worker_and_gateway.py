@@ -957,6 +957,83 @@ class TestWorkerAndHRInvariant(unittest.TestCase):
             with self.assertRaises(ValueError):
                 sonarr.get_releases(12)
 
+    def test_worker_ready_notification_includes_direct_link_or_home_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            dl_dir = root / "completed" / "cinemistou-bot"
+            movie_file = dl_dir / "Dune.2021.mkv"
+            movie_file.parent.mkdir(parents=True)
+            movie_file.write_bytes(b"0" * (16 * 1024 * 1024))
+
+            db = StateDB(root / "state.db")
+            try:
+                db.add_user("+33611112222", "Thomas", "wa")
+                r1 = db.create_request(
+                    requester_id="+33611112222",
+                    media_type="movie",
+                    external_id=438631,
+                    arr_id=None,
+                    title="Dune",
+                    year=2021,
+                    original_lang="eng",
+                    requested_lang="french",
+                    season_number=None,
+                    status="downloading",
+                    candidate={"size_gb": 3.5, "audio_class": "multi_vff"},
+                )
+                r2 = db.create_request(
+                    requester_id="+33611112222",
+                    media_type="movie",
+                    external_id=999999,
+                    arr_id=None,
+                    title="Pending",
+                    year=2024,
+                    original_lang="eng",
+                    requested_lang="original",
+                    season_number=None,
+                    status="downloading",
+                    candidate={"size_gb": 2.5, "audio_class": "original"},
+                )
+
+                jf = mock.Mock()
+                jf.is_configured.return_value = True
+                jf.find_by_provider_id.side_effect = [
+                    None,
+                    {"cinemistou_url": "https://cinemistou.com/web/#/details?id=jf-dune&serverId=srv1"},
+                    None,
+                    None,
+                    None,
+                    None,
+                ]
+                secrets = SecretLoader(root)
+                worker = MediaWorker(
+                    db=db,
+                    secrets=secrets,
+                    jellyfin=jf,
+                    ntfy=mock.Mock(),
+                    downloads_bot=dl_dir,
+                    fah_marker=root / ".fah-paused",
+                    probe_fn=lambda _p: {"audio_langs": {"eng", "fra"}, "track_count": 2, "needs_transcode": False},
+                    ingest_runner=lambda _cmd: (0, "ok"),
+                    jellyfin_poll_sleep_fn=lambda _s: None,
+                )
+                torrent = {
+                    "hash": "abc123",
+                    "name": "Dune.2021.mkv",
+                    "content_path": "/downloads/completed/cinemistou-bot/Dune.2021.mkv",
+                    "progress": 1.0,
+                    "amount_left": 0,
+                    "downloaded": 1000,
+                }
+                worker._process_completed(r1, torrent)
+                worker._process_completed(r2, torrent)
+
+                notifs = {n["request_id"]: n["message_text"] for n in db.list_pending_notifications(limit=10)}
+                self.assertIn("https://cinemistou.com/web/#/details?id=jf-dune&serverId=srv1", notifs[r1["id"]])
+                self.assertTrue(notifs[r2["id"]].endswith("\nhttps://cinemistou.com"))
+            finally:
+                db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

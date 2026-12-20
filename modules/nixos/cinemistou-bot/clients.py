@@ -194,6 +194,9 @@ class SecretLoader:
     def bot_public_base_url(self) -> str:
         return os.environ.get("BOT_PUBLIC_BASE_URL", "https://bot.cinemistou.com").rstrip("/")
 
+    def cinemistou_public_url(self) -> str:
+        return os.environ.get("CINEMISTOU_PUBLIC_URL", "https://cinemistou.com").strip().rstrip("/") or "https://cinemistou.com"
+
     def jfa_go_config(self) -> dict[str, dict[str, str]]:
         override = os.environ.get("JFA_GO_CONFIG_PATH", "").strip()
         path = Path(override) if override else (self.base_dir / "jfa-go" / "config.ini")
@@ -550,6 +553,7 @@ class JellyfinClient:
         cache_ttl: int = 60,
         channels_ttl: int = 120,
         guide_info_ttl: int = 600,
+        server_id_ttl: int = 3600,
     ) -> None:
         self.resolver = resolver
         self.secrets = secrets
@@ -558,6 +562,7 @@ class JellyfinClient:
         self.cache_ttl = cache_ttl
         self.channels_ttl = channels_ttl
         self.guide_info_ttl = guide_info_ttl
+        self.server_id_ttl = server_id_ttl
         self._lock = threading.Lock()
         self._auth_lock = threading.Lock()
         self._auth_token = ""
@@ -567,6 +572,8 @@ class JellyfinClient:
         self._channels_expiry = 0.0
         self._guide_info_cache: dict[str, Any] = {}
         self._guide_info_expiry = 0.0
+        self._server_id = ""
+        self._server_id_expiry = 0.0
 
     def _password_creds(self) -> tuple[str, str]:
         try:
@@ -651,18 +658,69 @@ class JellyfinClient:
                 raise
         raise RuntimeError("Jellyfin authentication retry exhausted")
 
-    def find_by_provider_id(self, media_type: str, provider: str, ext_id: str) -> dict[str, Any] | None:
+    def get_server_id(self, *, force_refresh: bool = False) -> str:
+        with self._lock:
+            if not force_refresh and time.monotonic() < self._server_id_expiry:
+                return self._server_id
+            try:
+                info = _http_json(f"{self._base_url()}/System/Info/Public", timeout=10.0) or {}
+                sid = str(info.get("Id") or "").strip() if isinstance(info, dict) else ""
+                if sid:
+                    self._server_id = sid
+                self._server_id_expiry = time.monotonic() + (self.server_id_ttl if sid else 60)
+                return self._server_id
+            except (urllib.error.HTTPError, RuntimeError, ValueError, UnicodeDecodeError):
+                self._server_id_expiry = time.monotonic() + 60
+                return self._server_id
+            except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException):
+                self.resolver.invalidate(self.container)
+                self._server_id_expiry = time.monotonic() + 60
+                return self._server_id
+
+    def item_url(self, item_id: str | None) -> str:
+        raw_id = str(item_id or "").strip()
+        if not raw_id:
+            return ""
+        base = self.secrets.cinemistou_public_url()
+        qid = urllib.parse.quote(raw_id, safe="")
+        sid = self.get_server_id()
+        if sid:
+            return f"{base}/web/#/details?id={qid}&serverId={urllib.parse.quote(sid, safe='')}"
+        return f"{base}/web/#/details?id={qid}"
+
+    def live_tv_guide_url(self) -> str:
+        base = self.secrets.cinemistou_public_url()
+        sid = self.get_server_id()
+        if sid:
+            return f"{base}/web/#/livetv?tab=1&serverId={urllib.parse.quote(sid, safe='')}"
+        return f"{base}/web/#/livetv?tab=1"
+
+    def live_tv_channels_url(self) -> str:
+        base = self.secrets.cinemistou_public_url()
+        sid = self.get_server_id()
+        if sid:
+            return f"{base}/web/#/livetv?tab=2&serverId={urllib.parse.quote(sid, safe='')}"
+        return f"{base}/web/#/livetv?tab=2"
+
+    def find_by_provider_id(
+        self,
+        media_type: str,
+        provider: str,
+        ext_id: str,
+        *,
+        force_refresh: bool = False,
+        include_episode_streams: bool = True,
+    ) -> dict[str, Any] | None:
         if not self.is_configured():
             return None
-        now = time.monotonic()
         with self._lock:
-            if not self._items_cache or now >= self._cache_expiry:
+            if force_refresh or not self._items_cache or time.monotonic() >= self._cache_expiry:
                 raw = self._request(
                     "/Items?IncludeItemTypes=Movie,Series&Recursive=true&Fields=ProviderIds,MediaSources",
                     timeout=30.0,
                 ) or {}
                 self._items_cache = list(raw.get("Items") or [])
-                self._cache_expiry = now + self.cache_ttl
+                self._cache_expiry = time.monotonic() + self.cache_ttl
             items = list(self._items_cache)
 
         want_type = "Movie" if media_type == "movie" else "Series"
@@ -683,7 +741,7 @@ class JellyfinClient:
                             audio_langs.add(lang)
                         elif st.get("Type") == "Subtitle":
                             sub_langs.add(lang)
-                if media_type == "series" and not audio_langs and item.get("Id"):
+                if include_episode_streams and media_type == "series" and not audio_langs and item.get("Id"):
                     try:
                         ep_raw = self._request(
                             f"/Items?ParentId={urllib.parse.quote(str(item['Id']))}&IncludeItemTypes=Episode&Recursive=true&Fields=MediaSources&Limit=5",
@@ -704,6 +762,7 @@ class JellyfinClient:
                 return {
                     "id": item.get("Id"),
                     "name": item.get("Name"),
+                    "cinemistou_url": self.item_url(item.get("Id")),
                     "audio_languages": sorted(audio_langs),
                     "subtitle_languages": sorted(sub_langs),
                 }

@@ -310,6 +310,7 @@ class MediaWorker:
         probe_fn: Callable[[Path], dict[str, Any]] = _probe_file,
         ingest_runner: Callable[[list[str]], tuple[int, str]] = _default_ingest_runner,
         now_fn: Callable[[], int] = lambda: int(time.time()),
+        jellyfin_poll_sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         self.db = db or StateDB()
         self.secrets = secrets or SecretLoader()
@@ -328,6 +329,7 @@ class MediaWorker:
         self.probe_fn = probe_fn
         self.ingest_runner = ingest_runner
         self.now_fn = now_fn
+        self.jellyfin_poll_sleep_fn = jellyfin_poll_sleep_fn
 
     def recover_fah_if_needed(self) -> None:
         if self.fah_marker.exists():
@@ -652,10 +654,28 @@ class MediaWorker:
                     self.bazarr.sync_and_search_series(int(arr_id))
             except Exception as exc:
                 print(f"worker post-import sync error req-{req_id}: {exc}", file=sys.stderr)
+        watch_url = ""
         try:
             self.jellyfin.refresh_library()
+            if self.jellyfin.is_configured() and req.get("external_id"):
+                provider = "Tmdb" if req["media_type"] == "movie" else "Tvdb"
+                for attempt in range(4):
+                    if attempt > 0:
+                        self.jellyfin_poll_sleep_fn(5.0)
+                    jf_hit = self.jellyfin.find_by_provider_id(
+                        str(req["media_type"]),
+                        provider,
+                        str(req["external_id"]),
+                        force_refresh=True,
+                        include_episode_streams=False,
+                    )
+                    if jf_hit and jf_hit.get("cinemistou_url"):
+                        watch_url = str(jf_hit["cinemistou_url"])
+                        break
         except Exception:
             pass
+        if not watch_url:
+            watch_url = self.secrets.cinemistou_public_url()
 
         elapsed = format_elapsed(self.now_fn() - int(req.get("created_at") or self.now_fn()))
         self.db.update_request(req_id, status="ready", error="")
@@ -668,7 +688,7 @@ class MediaWorker:
             names.append(u["name"] if u else sub)
             self.db.enqueue_notification(
                 sub,
-                f"{req['title']}{yr} est disponible sur Cinemistou ! [{lang_label}]",
+                f"{req['title']}{yr} est disponible sur Cinemistou ! [{lang_label}]\n{watch_url}",
                 request_id=req_id,
                 kind="ready",
             )
