@@ -91,7 +91,7 @@ in
     group = "cinemistou-bot";
     extraGroups = [ "cinemistou-req" ];
     home = "/var/lib/cinemistou-bot/home";
-    createHome = true;
+    createHome = false;
   };
 
   users.users.thomas.extraGroups = [ "cinemistou-req" ];
@@ -115,8 +115,9 @@ in
   # agent prompt, MCP server config, or fail-closed PreToolUse hook.
   systemd.tmpfiles.rules = [
     "d /var/lib/cinemistou-bot 0750 root cinemistou-bot -"
-    "d /var/lib/cinemistou-bot/home 0700 cinemistou-bot cinemistou-bot -"
-    "d /var/lib/cinemistou-bot/home/.gemini 0700 cinemistou-bot cinemistou-bot -"
+    "d /var/lib/cinemistou-bot/home 0750 root cinemistou-bot -"
+    "d /var/lib/cinemistou-bot/home/.gemini 0750 root cinemistou-bot -"
+    "d /var/lib/cinemistou-bot/home/.gemini/antigravity-cli 0700 cinemistou-bot cinemistou-bot -"
     "d /var/lib/cinemistou-bot/home/.gemini/config 0750 root cinemistou-bot -"
     "d /var/lib/cinemistou-bot/home/.gemini/config/agents 0750 root cinemistou-bot -"
     "d /var/lib/cinemistou-bot/home/.gemini/config/agents/cinemistou-concierge 0750 root cinemistou-bot -"
@@ -230,11 +231,8 @@ in
       PrivateTmp = true;
       NoNewPrivileges = true;
       ReadWritePaths = [
-        "/var/lib/cinemistou-bot/home"
+        "/var/lib/cinemistou-bot/home/.gemini/antigravity-cli"
         "-/run/cinemistou-req"
-      ];
-      ReadOnlyPaths = [
-        "/var/lib/cinemistou-bot/home/.gemini/config"
       ];
       MemoryMax = "1G";
       CPUQuota = "200%";

@@ -9,6 +9,7 @@ import shutil
 import signal
 import socketserver
 import sys
+import threading
 import traceback
 from pathlib import Path
 from typing import Any
@@ -708,7 +709,7 @@ def main() -> int:
 
     def _shutdown(signum: int, _frame: Any) -> None:
         print(f"cinemistou-reqd stopping (signal {signum})", file=sys.stderr)
-        server.shutdown()
+        threading.Thread(target=server.shutdown, daemon=True).start()
 
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)
