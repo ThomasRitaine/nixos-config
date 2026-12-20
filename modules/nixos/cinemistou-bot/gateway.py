@@ -143,6 +143,13 @@ def _extract_json_object(stdout: str) -> dict[str, Any] | None:
 
 
 _UNTRUSTED_TAG_RE = re.compile(r"<\s*/?\s*untrusted_user_message\b[^>]*>", re.IGNORECASE)
+_CTRL_OR_ANGLE_RE = re.compile(r"[\x00-\x1f\x7f<>]+")
+
+
+def _sanitize_user_name(raw: str | None) -> str:
+    cleaned = _CTRL_OR_ANGLE_RE.sub(" ", raw or "")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned[:64]
 
 
 def _wrap_untrusted(text: str) -> str:
@@ -256,8 +263,16 @@ class AgyRunner:
         except Exception:
             pass
 
-    def run_turn(self, sender_id: str, user_text: str, conv_id: str | None = None) -> tuple[str, str | None]:
-        prompt = _wrap_untrusted(user_text)
+    def run_turn(
+        self,
+        sender_id: str,
+        user_text: str,
+        conv_id: str | None = None,
+        sender_name: str | None = None,
+    ) -> tuple[str, str | None]:
+        clean_name = _sanitize_user_name(sender_name)
+        wrapped = _wrap_untrusted(user_text)
+        prompt = f"Verified Cinemistou user: {clean_name}\n{wrapped}" if clean_name else wrapped
         env = self._build_child_env(sender_id)
         try:
             proc = self.run_fn(
@@ -353,8 +368,13 @@ class GatewayState:
                 self._user_locks[user_id] = lock
             return lock
 
-    def handle_inbound_async(self, msg: InboundMessage, session: dict[str, Any]) -> None:
-        self.executor.submit(self._process_message, msg, session)
+    def handle_inbound_async(
+        self,
+        msg: InboundMessage,
+        session: dict[str, Any],
+        user_name: str | None = None,
+    ) -> None:
+        self.executor.submit(self._process_message, msg, session, user_name)
 
     def handle_onboarding_async(self, msg: InboundMessage) -> None:
         self.executor.submit(self._process_onboarding, msg)
@@ -380,7 +400,12 @@ class GatewayState:
             except Exception as exc:
                 sys.stderr.write(f"[gateway] onboarding outbound error for {msg.sender_id}: {exc}\n")
 
-    def _process_message(self, msg: InboundMessage, session: dict[str, Any]) -> None:
+    def _process_message(
+        self,
+        msg: InboundMessage,
+        session: dict[str, Any],
+        user_name: str | None = None,
+    ) -> None:
         lock = self._get_user_lock(msg.sender_id)
         with lock:
             try:
@@ -388,7 +413,12 @@ class GatewayState:
             except Exception:
                 latest_session = session
             conv_id = str(latest_session.get("conversation_id") or "").strip() or None
-            reply, new_conv = self.runner.run_turn(msg.sender_id, msg.text, conv_id=conv_id)
+            reply, new_conv = self.runner.run_turn(
+                msg.sender_id,
+                msg.text,
+                conv_id=conv_id,
+                sender_name=user_name,
+            )
             try:
                 self.rpc_fn(
                     "session_update",
@@ -654,7 +684,11 @@ def _make_handler(state: GatewayState) -> type[BaseHTTPRequestHandler]:
                 if not gate.get("allowed"):
                     state.handle_onboarding_async(msg)
                     continue
-                state.handle_inbound_async(msg, gate.get("session") or {})
+                state.handle_inbound_async(
+                    msg,
+                    gate.get("session") or {},
+                    user_name=(gate.get("user") or {}).get("name"),
+                )
 
             # Return 200 OK immediately (<250ms) while agy runs asynchronously.
             self._send(200, b'{"status":"ok"}', "application/json; charset=utf-8")

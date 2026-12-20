@@ -24,7 +24,7 @@ ACTIVE_STATUSES = (
     "processing",
     "uploading",
 )
-SESSION_IDLE_RESET_SEC = 86400
+SESSION_IDLE_RESET_SEC = 48 * 3600
 SESSION_MAX_TURNS = 30
 _PHONE_CHARS_RE = re.compile(r"^[\d+\s().-]+$")
 _PHONE_STRIP_RE = re.compile(r"[\s().-]+")

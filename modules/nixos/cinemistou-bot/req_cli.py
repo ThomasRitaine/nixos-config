@@ -52,6 +52,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("ping", help="Check daemon health, disk space, and Prowlarr counts")
     sp.add_argument("--json", action="store_true")
 
+    sp = sub.add_parser("notify-test", help="Send a test ntfy notification via cinemistou-reqd")
+    sp.add_argument("--title", default="Cinemistou Bot Test")
+    sp.add_argument("--message", default="Test notification from cinemistou-reqd")
+    sp.add_argument("--json", action="store_true")
+
     sp = sub.add_parser("indexers", help="Show live Prowlarr indexer classification")
     sp.add_argument("--refresh", action="store_true")
     sp.add_argument("--json", action="store_true")
@@ -111,6 +116,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.cmd == "ping":
             res = rpc_call("ping", {}, sock)
+        elif args.cmd == "notify-test":
+            res = rpc_call("alert_admin", {"title": args.title, "message": args.message}, sock)
+            _print_result(res, bool(getattr(args, "json", False)))
+            return 0 if (isinstance(res, dict) and res.get("sent")) else 1
         elif args.cmd == "indexers":
             res = rpc_call("indexers", {"refresh": args.refresh}, sock)
         elif args.cmd == "lookup":

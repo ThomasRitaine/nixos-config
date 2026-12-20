@@ -34,9 +34,10 @@ from adapters.whatsapp_cloud import (  # noqa: E402
     parse_webhook_messages,
     verify_signature,
 )
-from clients import QBittorrentClient, SecretLoader, SonarrClient  # noqa: E402
+from clients import NtfyClient, QBittorrentClient, SecretLoader, SonarrClient  # noqa: E402
 from db import StateDB, normalize_phone_id  # noqa: E402
-from gateway import AgyRunner, GatewayState, _wrap_untrusted, create_server  # noqa: E402
+from gateway import AgyRunner, GatewayState, _sanitize_user_name, _wrap_untrusted, create_server  # noqa: E402
+import req_cli  # noqa: E402
 from worker import (  # noqa: E402
     MISSING_TORRENT_TIMEOUT_SEC,
     STALLED_TIMEOUT_SEC,
@@ -145,6 +146,20 @@ class TestPhoneNormalizationAndDB(unittest.TestCase):
         self.db.record_inbound_message("wamid.2", "+33611112222", now=new_ts)
         nudges2 = self.db.list_due_hour22_nudges(now=new_ts + 22 * 3600 + 1800)
         self.assertEqual(len(nudges2), 1)
+
+    def test_session_idle_reset_is_48h(self) -> None:
+        base_ts = 1_700_000_000
+        self.db.add_user("+33611112222", "Thomas", "wa")
+        self.db.record_inbound_message("wamid.s1", "+33611112222", now=base_ts)
+        self.db.update_session("+33611112222", conversation_id="conv-48h", increment_turn=True, now=base_ts)
+
+        # After 36h idle, conversation_id is preserved.
+        after_36h = self.db.record_inbound_message("wamid.s2", "+33611112222", now=base_ts + 36 * 3600)
+        self.assertEqual(after_36h["session"]["conversation_id"], "conv-48h")
+
+        # After 49h idle, conversation_id resets to None.
+        after_49h = self.db.record_inbound_message("wamid.s3", "+33611112222", now=base_ts + 36 * 3600 + 49 * 3600)
+        self.assertIsNone(after_49h["session"]["conversation_id"])
 
 
 class TestWhatsAppBillingGuardrails(unittest.TestCase):
@@ -450,6 +465,8 @@ class TestGatewayHTTPAndAgyRunner(unittest.TestCase):
 
         self.assertEqual(len(self.runner_calls), 1)
         cmd, child_env = self.runner_calls[0]
+        prompt_arg = cmd[cmd.index("--print") + 1]
+        self.assertTrue(prompt_arg.startswith("Verified Cinemistou user: Thomas\n<untrusted_user_message>\n"))
         self.assertIn("--no-server", cmd)
         self.assertIn("--disable-slash-commands", cmd)
         self.assertIn("--model", cmd)
@@ -499,6 +516,43 @@ class TestGatewayHTTPAndAgyRunner(unittest.TestCase):
         self.assertEqual(wrapped.count("<untrusted_user_message>"), 1)
         self.assertEqual(wrapped.count("</untrusted_user_message>"), 1)
         self.assertNotIn("UNTRUSTED", wrapped.upper().replace("UNTRUSTED_USER_MESSAGE", "", 2))
+
+    def test_sanitize_user_name_and_ntfy_support_defaults(self) -> None:
+        self.assertEqual(_sanitize_user_name("Thomas\n<admin>\x00  Ritaine"), "Thomas admin Ritaine")
+        self.assertEqual(len(_sanitize_user_name("A" * 100)), 64)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            secrets = SecretLoader(Path(tmpdir))
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("NTFY_TOPIC", None)
+                self.assertEqual(secrets.ntfy_topic(), "cinemistou-support")
+            with mock.patch.dict(os.environ, {"NTFY_TOPIC": "custom-topic", "NTFY_TOKEN": "tk_secret_123"}, clear=False):
+                self.assertEqual(secrets.ntfy_topic(), "custom-topic")
+                resolver = mock.Mock()
+                resolver.get_ip.return_value = "172.18.0.16"
+                client = NtfyClient(resolver, secrets)
+                import io
+                stderr_buf = io.StringIO()
+                with (
+                    mock.patch("clients._http_json", side_effect=RuntimeError("HTTP 403 forbidden")),
+                    mock.patch("sys.stderr", stderr_buf),
+                ):
+                    self.assertFalse(client.notify_alert("Test", "Hello"))
+                err_out = stderr_buf.getvalue()
+                self.assertIn("custom-topic", err_out)
+                self.assertIn("HTTP 403 forbidden", err_out)
+                self.assertNotIn("tk_secret_123", err_out)
+                resolver.invalidate.assert_called_once_with("ntfy-ntfy-1")
+
+        with mock.patch.object(req_cli, "rpc_call", return_value={"sent": True}) as rpc_mock:
+            self.assertEqual(req_cli.main(["notify-test", "--json"]), 0)
+            rpc_mock.assert_called_once_with(
+                "alert_admin",
+                {"title": "Cinemistou Bot Test", "message": "Test notification from cinemistou-reqd"},
+                None,
+            )
+        with mock.patch.object(req_cli, "rpc_call", return_value={"sent": False}):
+            self.assertEqual(req_cli.main(["notify-test", "--json"]), 1)
 
     def test_chunked_webhook_post_verified_and_accepted(self) -> None:
         payload = json.dumps(

@@ -189,7 +189,7 @@ class SecretLoader:
         return os.environ.get("NTFY_TOKEN", "").strip()
 
     def ntfy_topic(self) -> str:
-        return os.environ.get("NTFY_TOPIC", "cinemistou").strip() or "cinemistou"
+        return os.environ.get("NTFY_TOPIC", "cinemistou-support").strip() or "cinemistou-support"
 
     def bot_public_base_url(self) -> str:
         return os.environ.get("BOT_PUBLIC_BASE_URL", "https://bot.cinemistou.com").rstrip("/")
@@ -866,17 +866,18 @@ class NtfyClient:
         self.port = port
 
     def _publish(self, payload: dict[str, Any]) -> bool:
+        body = dict(payload)
+        topic = str(body.setdefault("topic", self.secrets.ntfy_topic()))
         try:
             ip = self.resolver.get_ip(self.container, ("traefik",))
             headers = {"Content-Type": "application/json"}
             token = self.secrets.ntfy_token()
             if token:
                 headers["Authorization"] = f"Bearer {token}"
-            body = dict(payload)
-            body.setdefault("topic", self.secrets.ntfy_topic())
             _http_json(f"http://{ip}:{self.port}", method="POST", headers=headers, payload=body, timeout=10.0)
             return True
-        except Exception:
+        except Exception as exc:
+            print(f"ntfy publish error (topic={topic}): {exc}", file=sys.stderr)
             self.resolver.invalidate(self.container)
             return False
 

@@ -239,6 +239,8 @@ class ReqService:
             "indexers_french": sum(1 for v in enabled if v.get("is_french")),
             "indexers_private": sum(1 for v in enabled if v.get("is_private")),
             "jellyfin_configured": self.jellyfin.is_configured(),
+            "ntfy_topic": self.secrets.ntfy_topic(),
+            "ntfy_token_configured": bool(self.secrets.ntfy_token()),
             "wa_outbound_month": quota["year_month"],
             "wa_outbound_count": quota["count"],
             "wa_outbound_cap": 900,
