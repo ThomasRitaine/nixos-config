@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Narrow 5-tool stdio MCP server ('cinemistou') talking to cinemistou-reqd over Unix socket.
+"""Narrow 7-tool stdio MCP server ('cinemistou') talking to cinemistou-reqd over Unix socket.
 
 Security invariant: requester_id is bound STRICTLY out-of-band via CINEMISTOU_REQUESTER_ID
 environment variable and is NEVER accepted from LLM tool arguments.
@@ -107,6 +107,42 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "list_tv_channels",
+        "description": "List available Live TV channels on Cinemistou with their channel number and currently airing program.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Optional channel name/number filter (e.g. 'canal+', 'bein', 'tf1', 'rmc')."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 60, "default": 30},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "search_tv_guide",
+        "description": "Search the Live TV program guide (EPG) on Cinemistou in Europe/Paris time. Handles French sports aliases (LDC, PSG, F1, Ligue 1, etc.) and live/tonight/tomorrow/upcoming schedules.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Optional program/match/competition query (e.g. 'LDC', 'PSG', 'Formule 1')."},
+                "channel": {"type": "string", "description": "Optional channel filter (e.g. 'Canal+', 'beIN', 'TF1', 'FR2')."},
+                "when": {
+                    "type": "string",
+                    "enum": ["now", "tonight", "today", "tomorrow", "upcoming"],
+                    "description": "Time window in Paris time (defaults to 'upcoming' with query, 'tonight' without).",
+                },
+                "category": {
+                    "type": "string",
+                    "enum": ["all", "sports", "movie", "series", "news", "kids"],
+                    "default": "all",
+                },
+                "days": {"type": "integer", "minimum": 1, "maximum": 7, "description": "Days ahead for 'upcoming' window (default 7 with query, else 2)."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 30, "default": 15},
+            },
+            "additionalProperties": False,
+        },
+    },
 ]
 
 _TOOL_NAMES = frozenset(t["name"] for t in TOOL_DEFINITIONS)
@@ -178,6 +214,26 @@ def call_tool(name: str, args: dict[str, Any], *, rpc_fn: Any = rpc_call) -> Any
                 "limit": int(args.get("limit") or 10),
             },
         )
+    if name == "list_tv_channels":
+        return rpc_fn(
+            "live_tv_channels",
+            {
+                "query": str(args.get("query") or ""),
+                "limit": int(args.get("limit") or 30),
+            },
+        )
+    if name == "search_tv_guide":
+        params: dict[str, Any] = {
+            "query": str(args.get("query") or ""),
+            "channel": str(args.get("channel") or ""),
+            "category": str(args.get("category") or "all"),
+            "limit": int(args.get("limit") or 15),
+        }
+        if args.get("when") is not None:
+            params["when"] = str(args["when"])
+        if args.get("days") is not None:
+            params["days"] = int(args["days"])
+        return rpc_fn("live_tv_guide", params)
     raise ValueError(f"Unhandled tool: {name}")
 
 

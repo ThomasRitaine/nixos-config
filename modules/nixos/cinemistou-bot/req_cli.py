@@ -94,6 +94,20 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--limit", type=int, default=20)
     sp.add_argument("--json", action="store_true")
 
+    sp = sub.add_parser("tv-channels", help="List Jellyfin Live TV channels and current program")
+    sp.add_argument("--query", default="")
+    sp.add_argument("--limit", type=int, default=30)
+    sp.add_argument("--json", action="store_true")
+
+    sp = sub.add_parser("tv-guide", help="Search Jellyfin Live TV EPG program guide (Europe/Paris)")
+    sp.add_argument("--query", default="")
+    sp.add_argument("--channel", default="")
+    sp.add_argument("--when", choices=("now", "tonight", "today", "tomorrow", "upcoming"), default=None)
+    sp.add_argument("--category", choices=("all", "sports", "movie", "series", "news", "kids"), default="all")
+    sp.add_argument("--days", type=int, default=None)
+    sp.add_argument("--limit", type=int, default=15)
+    sp.add_argument("--json", action="store_true")
+
     sp_users = sub.add_parser("users", help="Manage allowlisted WhatsApp senders")
     usub = sp_users.add_subparsers(dest="users_cmd", required=True)
     u_ls = usub.add_parser("list")
@@ -153,6 +167,20 @@ def main(argv: list[str] | None = None) -> int:
                 {"requester_id": args.requester, "request_id": args.request_id, "limit": args.limit},
                 sock,
             )
+        elif args.cmd == "tv-channels":
+            res = rpc_call("live_tv_channels", {"query": args.query, "limit": args.limit}, sock)
+        elif args.cmd == "tv-guide":
+            payload: dict[str, Any] = {
+                "query": args.query,
+                "channel": args.channel,
+                "category": args.category,
+                "limit": args.limit,
+            }
+            if args.when is not None:
+                payload["when"] = args.when
+            if args.days is not None:
+                payload["days"] = args.days
+            res = rpc_call("live_tv_guide", payload, sock)
         elif args.cmd == "users":
             if args.users_cmd == "list":
                 res = rpc_call("users_list", {}, sock)

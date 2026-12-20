@@ -533,7 +533,12 @@ class SonarrClient:
 
 
 class JellyfinClient:
-    """Optional Jellyfin API client; gracefully skips when JELLYFIN_API_KEY is unset."""
+    """Jellyfin API client supporting JELLYFIN_API_KEY or jfa-go admin credentials."""
+
+    _AUTH_HEADER = (
+        'MediaBrowser Client="CinemistouBot", Device="vps-8karm", '
+        'DeviceId="cinemistou-reqd", Version="1.0.0"'
+    )
 
     def __init__(
         self,
@@ -543,24 +548,108 @@ class JellyfinClient:
         container: str = "jellyfin",
         port: int = 8096,
         cache_ttl: int = 60,
+        channels_ttl: int = 120,
+        guide_info_ttl: int = 600,
     ) -> None:
         self.resolver = resolver
         self.secrets = secrets
         self.container = container
         self.port = port
         self.cache_ttl = cache_ttl
+        self.channels_ttl = channels_ttl
+        self.guide_info_ttl = guide_info_ttl
         self._lock = threading.Lock()
+        self._auth_lock = threading.Lock()
+        self._auth_token = ""
         self._items_cache: list[dict[str, Any]] = []
         self._cache_expiry = 0.0
+        self._channels_cache: list[dict[str, Any]] = []
+        self._channels_expiry = 0.0
+        self._guide_info_cache: dict[str, Any] = {}
+        self._guide_info_expiry = 0.0
+
+    def _password_creds(self) -> tuple[str, str]:
+        try:
+            ini = self.secrets.jfa_go_config()
+            jf = ini.get("jellyfin") or {}
+            user = str(jf.get("username") or "").strip()
+            pw = str(jf.get("password") or "")
+            return user, pw
+        except Exception:
+            return "", ""
 
     def is_configured(self) -> bool:
-        return bool(self.secrets.jellyfin_key())
+        if self.secrets.jellyfin_key():
+            return True
+        user, pw = self._password_creds()
+        return bool(user and pw)
 
     def _base_url(self) -> str:
         return f"http://{self.resolver.get_ip(self.container, ('traefik',))}:{self.port}"
 
-    def _headers(self) -> dict[str, str]:
-        return {"X-Emby-Token": self.secrets.jellyfin_key()}
+    def _auth_headers(self, token: str) -> dict[str, str]:
+        return {
+            "Authorization": f'{self._AUTH_HEADER}, Token="{token}"',
+        }
+
+    def _login(self) -> str:
+        user, pw = self._password_creds()
+        if not user or not pw:
+            raise RuntimeError("Jellyfin credentials are not configured")
+        try:
+            resp = _http_json(
+                f"{self._base_url()}/Users/AuthenticateByName",
+                method="POST",
+                headers={"Authorization": self._AUTH_HEADER},
+                payload={"Username": user, "Pw": pw},
+                timeout=15.0,
+            ) or {}
+        except urllib.error.HTTPError:
+            raise
+        except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException):
+            self.resolver.invalidate(self.container)
+            raise
+        token = str(resp.get("AccessToken") or "").strip()
+        if not token:
+            raise RuntimeError("Jellyfin authentication response missing AccessToken")
+        return token
+
+    def _get_token(self, *, failed_token: str | None = None) -> tuple[str, bool]:
+        api_key = self.secrets.jellyfin_key()
+        if api_key:
+            return api_key, False
+        with self._auth_lock:
+            if not self._auth_token or (failed_token is not None and self._auth_token == failed_token):
+                self._auth_token = self._login()
+            return self._auth_token, True
+
+    def _request(
+        self,
+        path: str,
+        *,
+        method: str = "GET",
+        payload: Any = None,
+        timeout: float = 20.0,
+    ) -> Any:
+        token, using_pw = self._get_token()
+        for attempt in range(2):
+            try:
+                return _http_json(
+                    f"{self._base_url()}{path}",
+                    method=method,
+                    headers=self._auth_headers(token),
+                    payload=payload,
+                    timeout=timeout,
+                )
+            except urllib.error.HTTPError as exc:
+                if exc.code == 401 and using_pw and attempt == 0:
+                    token, using_pw = self._get_token(failed_token=token)
+                    continue
+                raise
+            except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException):
+                self.resolver.invalidate(self.container)
+                raise
+        raise RuntimeError("Jellyfin authentication retry exhausted")
 
     def find_by_provider_id(self, media_type: str, provider: str, ext_id: str) -> dict[str, Any] | None:
         if not self.is_configured():
@@ -568,15 +657,10 @@ class JellyfinClient:
         now = time.monotonic()
         with self._lock:
             if not self._items_cache or now >= self._cache_expiry:
-                try:
-                    raw = _http_json(
-                        f"{self._base_url()}/Items?IncludeItemTypes=Movie,Series&Recursive=true&Fields=ProviderIds,MediaSources",
-                        headers=self._headers(),
-                        timeout=30.0,
-                    ) or {}
-                except Exception:
-                    self.resolver.invalidate(self.container)
-                    raise
+                raw = self._request(
+                    "/Items?IncludeItemTypes=Movie,Series&Recursive=true&Fields=ProviderIds,MediaSources",
+                    timeout=30.0,
+                ) or {}
                 self._items_cache = list(raw.get("Items") or [])
                 self._cache_expiry = now + self.cache_ttl
             items = list(self._items_cache)
@@ -601,9 +685,8 @@ class JellyfinClient:
                             sub_langs.add(lang)
                 if media_type == "series" and not audio_langs and item.get("Id"):
                     try:
-                        ep_raw = _http_json(
-                            f"{self._base_url()}/Items?ParentId={urllib.parse.quote(str(item['Id']))}&IncludeItemTypes=Episode&Recursive=true&Fields=MediaSources&Limit=5",
-                            headers=self._headers(),
+                        ep_raw = self._request(
+                            f"/Items?ParentId={urllib.parse.quote(str(item['Id']))}&IncludeItemTypes=Episode&Recursive=true&Fields=MediaSources&Limit=5",
                             timeout=20.0,
                         ) or {}
                         for ep in ep_raw.get("Items") or []:
@@ -617,7 +700,7 @@ class JellyfinClient:
                                     elif st.get("Type") == "Subtitle":
                                         sub_langs.add(lang)
                     except Exception:
-                        self.resolver.invalidate(self.container)
+                        pass
                 return {
                     "id": item.get("Id"),
                     "name": item.get("Name"),
@@ -626,14 +709,96 @@ class JellyfinClient:
                 }
         return None
 
+    def get_live_tv_guide_info(self, *, force_refresh: bool = False) -> dict[str, Any]:
+        if not self.is_configured():
+            raise RuntimeError("Jellyfin is not configured")
+        with self._lock:
+            if force_refresh or time.monotonic() >= self._guide_info_expiry:
+                data = self._request("/LiveTv/GuideInfo", timeout=15.0) or {}
+                self._guide_info_cache = dict(data) if isinstance(data, dict) else {}
+                self._guide_info_expiry = time.monotonic() + self.guide_info_ttl
+            return dict(self._guide_info_cache)
+
+    def get_live_tv_channels(self, *, force_refresh: bool = False) -> list[dict[str, Any]]:
+        if not self.is_configured():
+            raise RuntimeError("Jellyfin is not configured")
+        with self._lock:
+            if force_refresh or time.monotonic() >= self._channels_expiry:
+                raw = self._request(
+                    "/LiveTv/Channels?AddCurrentProgram=true&EnableImages=false&EnableUserData=false&Fields=ChannelInfo",
+                    timeout=20.0,
+                ) or {}
+                self._channels_cache = list(raw.get("Items") or [])
+                self._channels_expiry = time.monotonic() + self.channels_ttl
+            return list(self._channels_cache)
+
+    def get_live_tv_programs(
+        self,
+        *,
+        channel_ids: list[str] | None = None,
+        min_end_date: str | None = None,
+        max_start_date: str | None = None,
+        is_airing: bool | None = None,
+        is_sports: bool | None = None,
+        is_movie: bool | None = None,
+        is_series: bool | None = None,
+        is_news: bool | None = None,
+        is_kids: bool | None = None,
+        limit: int = 1000,
+    ) -> list[dict[str, Any]]:
+        if not self.is_configured():
+            raise RuntimeError("Jellyfin is not configured")
+        dto: dict[str, Any] = {
+            "EnableImages": False,
+            "EnableUserData": False,
+            "EnableTotalRecordCount": False,
+            "Fields": ["Overview", "ChannelInfo", "Genres", "Tags"],
+            "SortBy": ["StartDate"],
+            "SortOrder": ["Ascending"],
+            "Limit": max(1, min(int(limit), 3000)),
+        }
+        if channel_ids:
+            dto["ChannelIds"] = list(channel_ids)
+        if min_end_date is not None:
+            dto["MinEndDate"] = min_end_date
+        if max_start_date is not None:
+            dto["MaxStartDate"] = max_start_date
+        if is_airing is not None:
+            dto["IsAiring"] = bool(is_airing)
+        if is_sports is not None:
+            dto["IsSports"] = bool(is_sports)
+        if is_movie is not None:
+            dto["IsMovie"] = bool(is_movie)
+        if is_series is not None:
+            dto["IsSeries"] = bool(is_series)
+        if is_news is not None:
+            dto["IsNews"] = bool(is_news)
+        if is_kids is not None:
+            dto["IsKids"] = bool(is_kids)
+        raw = self._request("/LiveTv/Programs", method="POST", payload=dto, timeout=30.0) or {}
+        return list(raw.get("Items") or [])
+
+    def search_live_tv_programs_items(self, search_term: str, *, limit: int = 80) -> list[dict[str, Any]]:
+        if not self.is_configured():
+            raise RuntimeError("Jellyfin is not configured")
+        q = urllib.parse.urlencode(
+            {
+                "IncludeItemTypes": "LiveTvProgram",
+                "Recursive": "true",
+                "SearchTerm": search_term,
+                "Fields": "Overview,ChannelInfo,Genres,Tags",
+                "SortBy": "StartDate",
+                "SortOrder": "Ascending",
+                "Limit": max(1, min(int(limit), 200)),
+            }
+        )
+        raw = self._request(f"/Items?{q}", timeout=20.0) or {}
+        return list(raw.get("Items") or [])
+
     def refresh_library(self) -> None:
         if not self.is_configured():
             return
-        try:
-            _http_json(f"{self._base_url()}/Library/Refresh", method="POST", headers=self._headers(), timeout=15.0)
-        except Exception:
-            self.resolver.invalidate(self.container)
-            raise
+        self._request("/Library/Refresh", method="POST", timeout=15.0)
 
 
 class QBittorrentClient:

@@ -56,6 +56,8 @@ let
           search_releases.eager = true;
           submit_request.eager = true;
           get_request_status.eager = true;
+          list_tv_channels.eager = true;
+          search_tv_guide.eager = true;
         };
       };
     }

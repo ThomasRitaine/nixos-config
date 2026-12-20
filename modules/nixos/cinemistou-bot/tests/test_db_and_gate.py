@@ -134,6 +134,8 @@ class TestPreToolUseGate(unittest.TestCase):
             "search_releases",
             "submit_request",
             "get_request_status",
+            "list_tv_channels",
+            "search_tv_guide",
         ):
             self.assertTrue(evaluate_payload({"toolCall": {"name": f"mcp_cinemistou_{tool}"}}))
             self.assertTrue(
@@ -183,13 +185,21 @@ class TestPreToolUseGate(unittest.TestCase):
 
 
 class TestMcpServer(unittest.TestCase):
-    def test_tools_list_has_exactly_five_tools_without_requester_id(self) -> None:
+    def test_tools_list_has_exactly_seven_tools_without_requester_id(self) -> None:
         resp = handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
         tools = resp["result"]["tools"]
         names = [t["name"] for t in tools]
         self.assertEqual(
             names,
-            ["search_catalog", "check_library", "search_releases", "submit_request", "get_request_status"],
+            [
+                "search_catalog",
+                "check_library",
+                "search_releases",
+                "submit_request",
+                "get_request_status",
+                "list_tv_channels",
+                "search_tv_guide",
+            ],
         )
         for t in TOOL_DEFINITIONS:
             self.assertNotIn("requester_id", t["inputSchema"]["properties"])
@@ -204,6 +214,29 @@ class TestMcpServer(unittest.TestCase):
         with mock.patch.dict(os.environ, {"CINEMISTOU_REQUESTER_ID": "+33611112222"}, clear=False):
             call_tool("submit_request", {"candidate_token": "cand_abc123"}, rpc_fn=fake_rpc)
             self.assertEqual(calls[0], ("grab", {"requester_id": "+33611112222", "candidate_token": "cand_abc123"}))
+
+            call_tool("list_tv_channels", {"query": "canal+", "limit": 10}, rpc_fn=fake_rpc)
+            self.assertEqual(calls[1], ("live_tv_channels", {"query": "canal+", "limit": 10}))
+
+            call_tool(
+                "search_tv_guide",
+                {"query": "LDC", "channel": "Canal+", "when": "upcoming", "days": 5, "limit": 10},
+                rpc_fn=fake_rpc,
+            )
+            self.assertEqual(
+                calls[2],
+                (
+                    "live_tv_guide",
+                    {
+                        "query": "LDC",
+                        "channel": "Canal+",
+                        "category": "all",
+                        "limit": 10,
+                        "when": "upcoming",
+                        "days": 5,
+                    },
+                ),
+            )
 
             with self.assertRaises(ValueError):
                 call_tool("submit_request", {"candidate_token": "cand_abc123", "requester_id": "admin"}, rpc_fn=fake_rpc)

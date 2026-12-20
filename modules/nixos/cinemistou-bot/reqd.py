@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import datetime
 import hmac
 import json
 import os
@@ -18,6 +19,7 @@ import traceback
 import unicodedata
 from pathlib import Path
 from typing import Any, Callable
+from zoneinfo import ZoneInfo
 
 from clients import (
     DockerResolver,
@@ -51,6 +53,244 @@ OTP_RESEND_COOLDOWN_SEC = 60
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
 _OTP_RE = re.compile(r"(?<!\d)(\d[\s-]?){5}\d(?!\d)")
 _WS_NORM_RE = re.compile(r"\s+")
+_ISO_FRAC_RE = re.compile(r"\.(\d+)(?=[Zz+-]|$)")
+_FR_WEEKDAYS = ("lun.", "mar.", "mer.", "jeu.", "ven.", "sam.", "dim.")
+
+_TV_QUERY_ALIASES: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
+    (("ldc", "c1", "ucl", "champions league", "ligue des champions"), ("ligue des champions", "champions league", "uefa champions", "ldc")),
+    (("c3", "europa league", "ligue europa"), ("ligue europa", "europa league")),
+    (("l1", "ligue 1"), ("ligue 1",)),
+    (("l2", "ligue 2"), ("ligue 2",)),
+    (("cdf", "coupe de france"), ("coupe de france",)),
+    (("cdm", "coupe du monde", "world cup"), ("coupe du monde", "world cup")),
+    (("psg", "paris sg", "paris-sg", "paris saint-germain"), ("psg", "paris-sg", "paris sg", "paris saint-germain")),
+    (("om", "olympique de marseille", "marseille"), ("olympique de marseille", "marseille")),
+    (("ol", "olympique lyonnais", "lyon"), ("olympique lyonnais", "lyon")),
+    (("f1", "formule 1"), ("formule 1", "f1", "grand prix")),
+    (("motogp", "moto gp"), ("motogp", "moto gp")),
+    (("top 14", "top14"), ("top 14", "top14")),
+    (("nba",), ("nba",)),
+    (("ufc", "mma"), ("ufc", "mma")),
+    (("tennis", "roland garros", "roland-garros"), ("tennis", "roland garros", "roland-garros")),
+    (("foot", "football"), ("football", "foot")),
+)
+_SPORTS_KEYWORDS = frozenset(
+    {
+        "ldc", "c1", "ucl", "champions league", "ligue des champions",
+        "c3", "europa league", "ligue europa",
+        "l1", "ligue 1", "l2", "ligue 2",
+        "cdf", "coupe de france", "cdm", "coupe du monde", "world cup",
+        "psg", "paris-sg", "paris sg", "paris saint-germain",
+        "om", "marseille", "ol", "lyon",
+        "f1", "formule 1", "motogp", "moto gp", "top 14", "top14",
+        "nba", "ufc", "mma", "tennis", "roland garros", "roland-garros",
+        "foot", "football", "match", "sport", "sports", "rugby", "basket",
+    }
+)
+_CHANNEL_ALIASES: dict[str, tuple[str, ...]] = {
+    "c+": ("canal+", "canal plus", "canal"),
+    "canal": ("canal+", "canal"),
+    "canal+": ("canal+", "canal"),
+    "canal +": ("canal+", "canal"),
+    "canal plus": ("canal+", "canal"),
+    "fr2": ("france 2",),
+    "f2": ("france 2",),
+    "fr3": ("france 3",),
+    "f3": ("france 3",),
+    "fr4": ("france 4",),
+    "f4": ("france 4",),
+    "fr5": ("france 5",),
+    "f5": ("france 5",),
+    "lequipe": ("equipe", "l'equipe"),
+    "l'equipe": ("equipe", "l'equipe"),
+    "bein": ("bein",),
+    "rmc": ("rmc",),
+    "eurosport": ("eurosport",),
+    "dazn": ("dazn",),
+    "tf1": ("tf1",),
+    "m6": ("m6",),
+    "w9": ("w9",),
+    "tmc": ("tmc",),
+    "arte": ("arte",),
+}
+_SPORTS_CHANNEL_HINTS = ("canal", "bein", "rmc", "eurosport", "dazn", "equipe", "sport", "foot", "tf1", "m6", "france 2", "france 3")
+_VALID_TV_WHEN = frozenset({"now", "tonight", "today", "tomorrow", "upcoming"})
+_VALID_TV_CATEGORIES = frozenset({"all", "sports", "movie", "series", "news", "kids"})
+_TV_STOPWORDS = frozenset({"le", "la", "les", "de", "du", "des", "un", "une", "et", "en", "au", "aux", "sur", "ce", "match"})
+
+
+def _paris_tz() -> datetime.tzinfo:
+    try:
+        return ZoneInfo("Europe/Paris")
+    except Exception:
+        return datetime.timezone(datetime.timedelta(hours=1))
+
+
+def _parse_iso_utc(raw: str | None) -> datetime.datetime | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    if text[-1] in ("Z", "z"):
+        text = text[:-1] + "+00:00"
+    text = _ISO_FRAC_RE.sub(lambda m: "." + m.group(1)[:6].ljust(6, "0"), text)
+    try:
+        dt = datetime.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return dt.astimezone(datetime.timezone.utc)
+
+
+def _fmt_iso_utc(dt: datetime.datetime) -> str:
+    return dt.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _fmt_paris_dt(dt_utc: datetime.datetime | None) -> str:
+    if dt_utc is None:
+        return ""
+    local = dt_utc.astimezone(_paris_tz())
+    wd = _FR_WEEKDAYS[local.weekday()]
+    return f"{wd} {local.strftime('%d/%m %H:%M')}"
+
+
+def _fmt_paris_short(dt_utc: datetime.datetime | None) -> str:
+    if dt_utc is None:
+        return ""
+    return dt_utc.astimezone(_paris_tz()).strftime("%H:%M")
+
+
+def _word_match(term: str, haystack: str) -> bool:
+    return bool(re.search(rf"(?<![a-z0-9]){re.escape(term)}(?![a-z0-9])", haystack))
+
+
+def _expand_tv_query_groups(query: str) -> list[list[str]]:
+    """Expand a TV query into AND-joined synonym groups (preserving multi-term constraints like 'psg ldc')."""
+    q = _norm_user_text(query)
+    if not q:
+        return []
+    groups: list[list[str]] = []
+    remaining = q
+
+    # Longest triggers first so 'ligue des champions' consumes before shorter tokens.
+    alias_pairs = sorted(
+        ((tr, exps) for triggers, exps in _TV_QUERY_ALIASES for tr in triggers),
+        key=lambda item: -len(item[0]),
+    )
+    matched_groups: set[tuple[str, ...]] = set()
+    for trigger, exps in alias_pairs:
+        pat = rf"(?<![a-z0-9]){re.escape(trigger)}(?![a-z0-9])"
+        if re.search(pat, remaining):
+            if exps not in matched_groups:
+                matched_groups.add(exps)
+                grp: list[str] = []
+                for e in exps:
+                    ne = _norm_user_text(e)
+                    if ne and ne not in grp:
+                        grp.append(ne)
+                if grp:
+                    groups.append(grp)
+            remaining = _WS_NORM_RE.sub(" ", re.sub(pat, " ", remaining)).strip()
+
+    for tok in remaining.split():
+        if len(tok) >= 2 and tok not in _TV_STOPWORDS:
+            groups.append([tok])
+
+    if not groups:
+        return [[q]]
+    return groups
+
+
+def _expand_tv_query(query: str) -> list[str]:
+    terms: list[str] = []
+    for grp in _expand_tv_query_groups(query):
+        for t in grp:
+            if t not in terms:
+                terms.append(t)
+    return terms
+
+
+def _is_sports_query(query: str) -> bool:
+    q = _norm_user_text(query)
+    if not q:
+        return False
+    if q in _SPORTS_KEYWORDS:
+        return True
+    return any(_word_match(kw, q) for kw in _SPORTS_KEYWORDS)
+
+
+def _channel_sort_key(ch: dict[str, Any]) -> tuple[int, int, str]:
+    num_raw = str(ch.get("Number") or ch.get("ChannelNumber") or "").strip()
+    if num_raw.isdigit():
+        return (0, int(num_raw), _norm_user_text(str(ch.get("Name") or "")))
+    return (1, 0, _norm_user_text(str(ch.get("Name") or "")))
+
+
+def _match_tv_channels(query: str, channels: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    q = _norm_user_text(query)
+    if not q:
+        return list(channels)
+    terms = [q]
+    for alias, targets in _CHANNEL_ALIASES.items():
+        if q == _norm_user_text(alias):
+            for t in targets:
+                nt = _norm_user_text(t)
+                if nt and nt not in terms:
+                    terms.append(nt)
+    hits: list[dict[str, Any]] = []
+    for ch in channels:
+        name_norm = _norm_user_text(str(ch.get("Name") or ""))
+        num_norm = _norm_user_text(str(ch.get("Number") or ch.get("ChannelNumber") or ""))
+        if any(t == num_norm or t in name_norm for t in terms):
+            hits.append(ch)
+    return hits
+
+
+def _program_matches_groups(prog: dict[str, Any], groups: list[list[str]]) -> bool:
+    if not groups:
+        return True
+    parts = [
+        str(prog.get("Name") or ""),
+        str(prog.get("EpisodeTitle") or ""),
+        str(prog.get("Overview") or ""),
+        " ".join(str(g) for g in (prog.get("Genres") or [])),
+        " ".join(str(t) for t in (prog.get("Tags") or [])),
+    ]
+    hay = _norm_user_text(" ".join(parts))
+    return all(any(_word_match(term, hay) for term in grp) for grp in groups)
+
+
+def _program_matches_terms(prog: dict[str, Any], terms: list[str], fallback_tokens: list[str]) -> bool:
+    groups = [[t for t in terms]] if terms else []
+    if groups:
+        if _program_matches_groups(prog, groups):
+            return True
+    if fallback_tokens:
+        return _program_matches_groups(prog, [[tok] for tok in fallback_tokens])
+    return False
+
+
+def _program_matches_category(prog: dict[str, Any], category: str) -> bool:
+    if category == "all":
+        return True
+    flag_map = {
+        "sports": "IsSports",
+        "movie": "IsMovie",
+        "series": "IsSeries",
+        "news": "IsNews",
+        "kids": "IsKids",
+    }
+    flag = flag_map.get(category)
+    if flag and bool(prog.get(flag)):
+        return True
+    if category == "sports":
+        genres_tags = _norm_user_text(
+            " ".join(str(x) for x in list(prog.get("Genres") or []) + list(prog.get("Tags") or []))
+            + " "
+            + str(prog.get("Name") or "")
+        )
+        return any(kw in genres_tags for kw in ("sport", "football", "rugby", "basket", "tennis", "formule 1"))
+    return False
 
 
 def extract_email(text: str) -> str | None:
@@ -79,7 +319,8 @@ def mask_email(email: str) -> str:
 
 
 def _norm_user_text(raw: str) -> str:
-    decomposed = unicodedata.normalize("NFKD", raw or "")
+    cleaned = (raw or "").replace("\u2019", "'").replace("\u2018", "'")
+    decomposed = unicodedata.normalize("NFKD", cleaned)
     ascii_ish = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
     return _WS_NORM_RE.sub(" ", ascii_ish.lower()).strip()
 
@@ -211,6 +452,8 @@ class ReqService:
             "users_list": self._users_list,
             "users_add": self._users_add,
             "users_remove": self._users_remove,
+            "live_tv_channels": self._live_tv_channels,
+            "live_tv_guide": self._live_tv_guide,
             "inbound_message": self._inbound_message,
             "onboarding_step": self._onboarding_step,
             "session_get": self._session_get,
@@ -728,6 +971,325 @@ class ReqService:
         if not user_id:
             raise ValueError("user_id is required")
         return {"removed": self.db.remove_user(user_id)}
+
+    def _format_channel_entry(self, ch: dict[str, Any]) -> dict[str, Any]:
+        entry: dict[str, Any] = {
+            "channel_number": sanitize_title(str(ch.get("Number") or ch.get("ChannelNumber") or ""), 16),
+            "channel_name": sanitize_title(str(ch.get("Name") or ""), 80),
+        }
+        cur = ch.get("CurrentProgram")
+        if isinstance(cur, dict) and cur.get("Name"):
+            st = _parse_iso_utc(cur.get("StartDate"))
+            en = _parse_iso_utc(cur.get("EndDate"))
+            entry["current_program"] = {
+                "title": sanitize_title(str(cur.get("Name") or ""), 120),
+                "start_paris": _fmt_paris_short(st),
+                "end_paris": _fmt_paris_short(en),
+                "overview": sanitize_title(str(cur.get("Overview") or ""), 140),
+                "is_sports": bool(cur.get("IsSports")),
+            }
+        return entry
+
+    def _live_tv_channels(self, params: dict[str, Any]) -> dict[str, Any]:
+        if not self.jellyfin.is_configured():
+            return {"ok": False, "error": "jellyfin_not_configured", "channels": []}
+        query = str(params.get("query") or "").strip()
+        limit = max(1, min(int(params.get("limit") or 30), 60))
+        now_utc = datetime.datetime.fromtimestamp(self.now_fn(), tz=datetime.timezone.utc)
+        try:
+            all_channels = sorted(self.jellyfin.get_live_tv_channels(), key=_channel_sort_key)
+        except Exception as exc:
+            print(f"live_tv_channels error: {exc}", file=sys.stderr)
+            return {"ok": False, "error": "jellyfin_unavailable", "channels": []}
+        matched = _match_tv_channels(query, all_channels) if query else all_channels
+        return {
+            "ok": True,
+            "current_time_paris": _fmt_paris_dt(now_utc),
+            "total_channels": len(all_channels),
+            "matched_channels": len(matched),
+            "channels": [self._format_channel_entry(ch) for ch in matched[:limit]],
+        }
+
+    def _live_tv_guide(self, params: dict[str, Any]) -> dict[str, Any]:
+        if not self.jellyfin.is_configured():
+            return {"ok": False, "error": "jellyfin_not_configured", "programs": []}
+
+        query = str(params.get("query") or "").strip()
+        channel_query = str(params.get("channel") or "").strip()
+        when_raw = str(params.get("when") or "").strip().lower()
+        when = when_raw if when_raw in _VALID_TV_WHEN else ("upcoming" if query else "tonight")
+        cat_raw = str(params.get("category") or "all").strip().lower()
+        category = cat_raw if cat_raw in _VALID_TV_CATEGORIES else "all"
+        default_days = 7 if (when == "upcoming" and query) else 2
+        days = max(1, min(int(params.get("days") or default_days), 7))
+        limit = max(1, min(int(params.get("limit") or 15), 30))
+
+        now_utc = datetime.datetime.fromtimestamp(self.now_fn(), tz=datetime.timezone.utc)
+        paris = _paris_tz()
+        now_local = now_utc.astimezone(paris)
+        today_00 = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
+
+        is_airing: bool | None = None
+        if when == "now":
+            win_start_local = now_local
+            win_end_local = now_local + datetime.timedelta(minutes=5)
+            is_airing = True
+        elif when == "tonight":
+            evening = today_00 + datetime.timedelta(hours=(19 if (query or channel_query) else 20))
+            win_start_local = max(now_local, evening)
+            win_end_local = today_00 + datetime.timedelta(days=1, hours=1)
+        elif when == "today":
+            win_start_local = now_local
+            win_end_local = today_00 + datetime.timedelta(days=1, hours=2)
+        elif when == "tomorrow":
+            win_start_local = today_00 + datetime.timedelta(days=1)
+            win_end_local = today_00 + datetime.timedelta(days=2, hours=2)
+        else:
+            win_start_local = now_local
+            win_end_local = now_local + datetime.timedelta(days=days)
+
+        win_start_utc = win_start_local.astimezone(datetime.timezone.utc)
+        win_end_utc = win_end_local.astimezone(datetime.timezone.utc)
+        win_start_iso = _fmt_iso_utc(win_start_utc)
+        win_end_iso = _fmt_iso_utc(win_end_utc)
+
+        guide_end_utc: datetime.datetime | None = None
+        try:
+            ginfo = self.jellyfin.get_live_tv_guide_info() or {}
+            guide_end_utc = _parse_iso_utc(ginfo.get("EndDate"))
+        except Exception:
+            guide_end_utc = None
+
+        try:
+            all_channels = sorted(self.jellyfin.get_live_tv_channels(), key=_channel_sort_key)
+        except Exception as exc:
+            print(f"live_tv_guide channels error: {exc}", file=sys.stderr)
+            return {"ok": False, "error": "jellyfin_unavailable", "programs": []}
+        ch_by_id = {str(ch.get("Id") or ""): ch for ch in all_channels if ch.get("Id")}
+
+        channel_ids: list[str] | None = None
+        if channel_query:
+            matched_chs = _match_tv_channels(channel_query, all_channels)
+            if not matched_chs:
+                return {
+                    "ok": True,
+                    "current_time_paris": _fmt_paris_dt(now_utc),
+                    "guide_end_paris": _fmt_paris_dt(guide_end_utc),
+                    "when": when,
+                    "category": category,
+                    "query": sanitize_title(query, 80),
+                    "channel": sanitize_title(channel_query, 64),
+                    "note": "channel_not_found",
+                    "programs": [],
+                    "available_channels": [
+                        {
+                            "channel_number": sanitize_title(str(c.get("Number") or c.get("ChannelNumber") or ""), 16),
+                            "channel_name": sanitize_title(str(c.get("Name") or ""), 80),
+                        }
+                        for c in all_channels[:30]
+                    ],
+                }
+            channel_ids = [str(c["Id"]) for c in matched_chs if c.get("Id")]
+
+        allowed_ch_set = set(channel_ids) if channel_ids is not None else None
+        raw_items: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        partial_error = False
+
+        def _append_unique(items: list[dict[str, Any]]) -> None:
+            for it in items:
+                it_id = str(it.get("Id") or "")
+                if it_id:
+                    if it_id in seen_ids:
+                        continue
+                    seen_ids.add(it_id)
+                raw_items.append(it)
+
+        def _in_window_and_filters(prog: dict[str, Any]) -> bool:
+            if allowed_ch_set is not None and str(prog.get("ChannelId") or "") not in allowed_ch_set:
+                return False
+            st = _parse_iso_utc(prog.get("StartDate"))
+            en = _parse_iso_utc(prog.get("EndDate"))
+            if st is None or en is None:
+                return False
+            if en <= win_start_utc or st >= win_end_utc:
+                return False
+            if is_airing and not (st <= now_utc < en):
+                return False
+            if not _program_matches_category(prog, category):
+                return False
+            return True
+
+        sports_query = _is_sports_query(query) if query else False
+        cat_kwargs: dict[str, bool | None] = {
+            "is_sports": True if category == "sports" else None,
+            "is_movie": True if category == "movie" else None,
+            "is_series": True if category == "series" else None,
+            "is_news": True if category == "news" else None,
+            "is_kids": True if category == "kids" else None,
+        }
+
+        def _fetch_epg_chunks(kwargs: dict[str, bool | None]) -> list[dict[str, Any]]:
+            # Walk day-sized slices so 7-day ascending queries never truncate after day 1.
+            chunk_items: list[dict[str, Any]] = []
+            cursor = win_start_utc
+            while cursor < win_end_utc:
+                chunk_end = min(cursor + datetime.timedelta(hours=24), win_end_utc)
+                chunk_items.extend(
+                    self.jellyfin.get_live_tv_programs(
+                        channel_ids=channel_ids,
+                        min_end_date=_fmt_iso_utc(cursor),
+                        max_start_date=_fmt_iso_utc(chunk_end),
+                        is_airing=is_airing,
+                        limit=2500,
+                        **kwargs,
+                    )
+                )
+                cursor = chunk_end
+            return chunk_items
+
+        if query:
+            groups = _expand_tv_query_groups(query)
+            # Pick representative search terms from every matched group (max 6 calls).
+            search_terms: list[str] = []
+            for grp in groups:
+                for t in grp[:2]:
+                    if t not in search_terms:
+                        search_terms.append(t)
+                    if len(search_terms) >= 6:
+                        break
+                if len(search_terms) >= 6:
+                    break
+
+            items_truncated = False
+            for term in search_terms:
+                try:
+                    found = self.jellyfin.search_live_tv_programs_items(term, limit=200)
+                except Exception as exc:
+                    print(f"live_tv_guide items search error: {exc}", file=sys.stderr)
+                    continue
+                if len(found) >= 200:
+                    items_truncated = True
+                _append_unique(
+                    [
+                        p
+                        for p in found
+                        if _in_window_and_filters(p) and _program_matches_groups(p, groups)
+                    ]
+                )
+
+            if len(raw_items) < 5 or items_truncated:
+                local_kwargs = dict(cat_kwargs)
+                if local_kwargs["is_sports"] is None and sports_query:
+                    local_kwargs["is_sports"] = True
+                try:
+                    epg_pool = _fetch_epg_chunks(local_kwargs)
+                    _append_unique(
+                        [
+                            p
+                            for p in epg_pool
+                            if _in_window_and_filters(p) and _program_matches_groups(p, groups)
+                        ]
+                    )
+                    if sports_query and category == "all" and not raw_items:
+                        local_kwargs["is_sports"] = None
+                        epg_pool = _fetch_epg_chunks(local_kwargs)
+                        _append_unique(
+                            [
+                                p
+                                for p in epg_pool
+                                if _in_window_and_filters(p) and _program_matches_groups(p, groups)
+                            ]
+                        )
+                except Exception as exc:
+                    print(f"live_tv_guide programs fallback error: {exc}", file=sys.stderr)
+                    if not raw_items:
+                        return {"ok": False, "error": "jellyfin_unavailable", "programs": []}
+                    partial_error = True
+        else:
+            try:
+                epg_pool = _fetch_epg_chunks(cat_kwargs)
+                _append_unique([p for p in epg_pool if _in_window_and_filters(p)])
+            except Exception as exc:
+                print(f"live_tv_guide browse error: {exc}", file=sys.stderr)
+                return {"ok": False, "error": "jellyfin_unavailable", "programs": []}
+
+        # Deduplicate by (channel_id, start_iso, normalized title).
+        deduped: list[tuple[datetime.datetime, tuple[int, int, str], bool, dict[str, Any]]] = []
+        seen_keys: set[tuple[str, str, str]] = set()
+        prime_target = (today_00 + datetime.timedelta(hours=21)).astimezone(datetime.timezone.utc)
+        prime_floor = (today_00 + datetime.timedelta(hours=19, minutes=30)).astimezone(datetime.timezone.utc)
+        prime_ceil = (today_00 + datetime.timedelta(hours=22, minutes=15)).astimezone(datetime.timezone.utc)
+
+        for prog in raw_items:
+            cid = str(prog.get("ChannelId") or "")
+            ch_meta = ch_by_id.get(cid) or {}
+            st = _parse_iso_utc(prog.get("StartDate"))
+            en = _parse_iso_utc(prog.get("EndDate"))
+            if st is None or en is None:
+                continue
+            title_raw = str(prog.get("Name") or "").strip()
+            key = (cid, _fmt_iso_utc(st), _norm_user_text(title_raw))
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+
+            ch_num = str(
+                ch_meta.get("Number") or ch_meta.get("ChannelNumber") or prog.get("ChannelNumber") or ""
+            ).strip()
+            ch_name = str(ch_meta.get("Name") or prog.get("ChannelName") or "").strip()
+            sort_ch = (0, int(ch_num), _norm_user_text(ch_name)) if ch_num.isdigit() else (1, 0, _norm_user_text(ch_name))
+            is_prime = bool((prime_floor <= st < prime_ceil) or (st <= prime_target < en))
+            deduped.append(
+                (
+                    st,
+                    sort_ch,
+                    is_prime,
+                    {
+                        "title": sanitize_title(title_raw, 120),
+                        "episode_title": sanitize_title(str(prog.get("EpisodeTitle") or ""), 100),
+                        "channel_number": sanitize_title(ch_num, 16),
+                        "channel_name": sanitize_title(ch_name, 80),
+                        "start_paris": _fmt_paris_dt(st),
+                        "end_paris": _fmt_paris_short(en),
+                        "is_airing": bool(st <= now_utc < en),
+                        "is_sports": bool(prog.get("IsSports")),
+                        "overview": sanitize_title(str(prog.get("Overview") or ""), 160),
+                    },
+                )
+            )
+
+        if when == "tonight" and not query and not channel_query:
+            deduped.sort(key=lambda item: (not item[2], item[0], item[1]))
+        else:
+            deduped.sort(key=lambda item: (item[0], item[1]))
+
+        programs = [item[3] for item in deduped[:limit]]
+        result: dict[str, Any] = {
+            "ok": True,
+            "current_time_paris": _fmt_paris_dt(now_utc),
+            "window_start_paris": _fmt_paris_dt(win_start_utc),
+            "window_end_paris": _fmt_paris_dt(win_end_utc),
+            "guide_end_paris": _fmt_paris_dt(guide_end_utc),
+            "when": when,
+            "category": category,
+            "query": sanitize_title(query, 80),
+            "total_matched": len(deduped),
+            "programs": programs,
+        }
+        if partial_error:
+            result["partial"] = True
+        if not programs and (sports_query or category == "sports"):
+            relevant = [
+                {
+                    "channel_number": sanitize_title(str(c.get("Number") or c.get("ChannelNumber") or ""), 16),
+                    "channel_name": sanitize_title(str(c.get("Name") or ""), 80),
+                }
+                for c in all_channels
+                if any(h in _norm_user_text(str(c.get("Name") or "")) for h in _SPORTS_CHANNEL_HINTS)
+            ]
+            result["relevant_channels"] = relevant[:25]
+        return result
 
     def _inbound_message(self, params: dict[str, Any]) -> dict[str, Any]:
         wamid = str(params.get("wamid") or "").strip()

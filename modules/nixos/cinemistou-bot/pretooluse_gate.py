@@ -17,6 +17,8 @@ ALLOWED_TOOLS = frozenset(
         "search_releases",
         "submit_request",
         "get_request_status",
+        "list_tv_channels",
+        "search_tv_guide",
     }
 )
 ALLOWED_EAGER_NAMES = frozenset(f"mcp_cinemistou_{t}" for t in ALLOWED_TOOLS)
