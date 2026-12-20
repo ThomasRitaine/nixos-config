@@ -37,7 +37,9 @@
           "systemd-resolved.service",
           "cinemistou-reqd.service",
           "cinemistou-worker.service",
-          "cinemistou-bot-gateway.service"
+          "cinemistou-bot-gateway.service",
+          "fleet-opsd.service",
+          "docker-ha-mcp-phoenix86.service"
         ];
         var allowedVerbs = [
           "start",

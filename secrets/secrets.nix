@@ -56,6 +56,9 @@ in
   "servers/vps-8karm/restic-password.age".publicKeys = admins ++ [ vps-8karm ];
   "servers/vps-8karm/grafana-secret-key.age".publicKeys = admins ++ [ vps-8karm ];
   "servers/vps-8karm/cinemistou-bot-channel.env.age".publicKeys = admins ++ [ vps-8karm ];
+  "servers/vps-8karm/fleet-ops-ssh-key.age".publicKeys = admins ++ [ vps-8karm ];
+  "servers/vps-8karm/ha-phoenix86-mcp.env.age".publicKeys = admins ++ [ vps-8karm ];
+  "servers/vps-8karm/ha-phoenix86-mcp-path.age".publicKeys = admins ++ [ vps-8karm ];
 
   # phoenix86
   "servers/phoenix86/thomas-password.age".publicKeys = admins ++ [ phoenix86 ];

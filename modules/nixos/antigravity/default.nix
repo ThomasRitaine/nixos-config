@@ -6,6 +6,7 @@
 
 {
   imports = [
+    ./fleet
     ./memory
     ./review
   ];
