@@ -192,6 +192,7 @@ in
     containers.ha-mcp-phoenix86 = {
       image = "ghcr.io/homeassistant-ai/ha-mcp:9.5.0";
       cmd = [ "ha-mcp-web" ];
+      log-driver = "json-file";
       ports = [ "127.0.0.1:8086:8086" ];
       environment = {
         MCP_PORT = "8086";
