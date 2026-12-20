@@ -63,7 +63,6 @@
         "grisou"
         "sushi"
         "mc-estou"
-        "agouz"
         "picsou"
         "joburg"
         "slayyy"
