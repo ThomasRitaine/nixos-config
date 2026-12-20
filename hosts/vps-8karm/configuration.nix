@@ -10,6 +10,7 @@
     ../../modules/nixos/monitoring
     ../../modules/nixos/server/common.nix
     ../../modules/nixos/antigravity
+    ../../modules/nixos/app-manager-apps
     ../../modules/nixos/beszel-agent.nix
     ../../modules/nixos/beszel-hub.nix
     ../../modules/nixos/cinemistou
