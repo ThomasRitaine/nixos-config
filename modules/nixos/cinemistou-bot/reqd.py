@@ -126,6 +126,16 @@ class ReqService:
             "users_list": self._users_list,
             "users_add": self._users_add,
             "users_remove": self._users_remove,
+            "inbound_message": self._inbound_message,
+            "session_get": self._session_get,
+            "session_update": self._session_update,
+            "session_reset": self._session_reset,
+            "quota_reserve_outbound": self._quota_reserve_outbound,
+            "notifications_pending": self._notifications_pending,
+            "notification_done": self._notification_done,
+            "nudges_due": self._nudges_due,
+            "nudge_sent": self._nudge_sent,
+            "alert_admin": self._alert_admin,
         }
         fn = dispatch.get(method)
         if not fn:
@@ -135,6 +145,7 @@ class ReqService:
     def _ping(self, _: dict[str, Any]) -> dict[str, Any]:
         idx_map = self.prowlarr.get_indexers()
         enabled = [v for v in idx_map.values() if v.get("enable")]
+        quota = self.db.get_outbound_quota()
         return {
             "ok": True,
             "free_disk_gb": _free_disk_gb(),
@@ -142,6 +153,9 @@ class ReqService:
             "indexers_french": sum(1 for v in enabled if v.get("is_french")),
             "indexers_private": sum(1 for v in enabled if v.get("is_private")),
             "jellyfin_configured": self.jellyfin.is_configured(),
+            "wa_outbound_month": quota["year_month"],
+            "wa_outbound_count": quota["count"],
+            "wa_outbound_cap": 900,
         }
 
     def _indexers(self, params: dict[str, Any]) -> list[dict[str, Any]]:
@@ -508,10 +522,27 @@ class ReqService:
                     float(req["candidate"]["size_gb"]),
                     int(req["candidate"]["seeders"]),
                 )
+                yr = f" ({req['year']})" if req.get("year") else ""
+                for sub in req.get("subscribers") or []:
+                    self.db.enqueue_notification(
+                        sub,
+                        f"Bonne nouvelle ! Ta demande pour {req['title']}{yr} a été approuvée par Thomas et est en cours de téléchargement. Je te préviens dès qu'elle est prête sur Cinemistou.",
+                        request_id=req_id,
+                        kind="approved",
+                    )
             except Exception as exc:
                 self.db.update_request(req_id, status="failed", error=str(exc))
                 self.ntfy.notify_alert("Cinemistou Approved Grab Failed", f"{req['title']}: {exc}")
                 return {"ok": False, "error": str(exc), "request_id": req_id}
+        else:
+            yr = f" ({req['year']})" if req.get("year") else ""
+            for sub in req.get("subscribers") or []:
+                self.db.enqueue_notification(
+                    sub,
+                    f"Désolé, ta demande pour {req['title']}{yr} n'a pas été approuvée pour le moment. N'hésite pas à voir directement avec Thomas.",
+                    request_id=req_id,
+                    kind="denied",
+                )
         self.db.audit("admin", f"approval_{consumed['action']}", {"request_id": req_id})
         return {"ok": True, "request_id": req_id, "action": consumed["action"], "title": req["title"]}
 
@@ -565,6 +596,78 @@ class ReqService:
         if not user_id:
             raise ValueError("user_id is required")
         return {"removed": self.db.remove_user(user_id)}
+
+    def _inbound_message(self, params: dict[str, Any]) -> dict[str, Any]:
+        wamid = str(params.get("wamid") or "").strip()
+        user_id = str(params.get("user_id") or "").strip()
+        if not wamid or not user_id:
+            raise ValueError("wamid and user_id are required")
+        return self.db.record_inbound_message(wamid, user_id)
+
+    def _session_get(self, params: dict[str, Any]) -> dict[str, Any] | None:
+        user_id = str(params.get("user_id") or "").strip()
+        if not user_id:
+            raise ValueError("user_id is required")
+        return self.db.get_session(user_id)
+
+    def _session_update(self, params: dict[str, Any]) -> dict[str, Any]:
+        user_id = str(params.get("user_id") or "").strip()
+        if not user_id:
+            raise ValueError("user_id is required")
+        conv_id = params.get("conversation_id")
+        return self.db.update_session(
+            user_id,
+            conversation_id=str(conv_id) if conv_id else None,
+            increment_turn=bool(params.get("increment_turn", True)),
+        )
+
+    def _session_reset(self, params: dict[str, Any]) -> dict[str, Any]:
+        user_id = str(params.get("user_id") or "").strip()
+        if not user_id:
+            raise ValueError("user_id is required")
+        self.db.reset_session(user_id)
+        return {"ok": True}
+
+    def _quota_reserve_outbound(self, _: dict[str, Any]) -> dict[str, Any]:
+        res = self.db.reserve_outbound_quota(warn_at=800, hard_cap=900)
+        if res.get("notify_warn"):
+            self.ntfy.notify_alert(
+                "Cinemistou WA Quota Warning",
+                f"WhatsApp outbound replies reached {res['count']}/{res['hard_cap']} for {res['year_month']}.",
+            )
+        if res.get("notify_cap"):
+            self.ntfy.notify_alert(
+                "Cinemistou WA Quota CAPPED",
+                f"Hard cap reached ({res['count']}/{res['hard_cap']}) for {res['year_month']}. Outbound replies blocked until next month (€0.00 guardrail).",
+            )
+        return res
+
+    def _notifications_pending(self, params: dict[str, Any]) -> list[dict[str, Any]]:
+        return self.db.list_pending_notifications(limit=int(params.get("limit") or 20))
+
+    def _notification_done(self, params: dict[str, Any]) -> dict[str, Any]:
+        notif_id = int(params.get("id") or 0)
+        if notif_id <= 0:
+            raise ValueError("positive id is required")
+        err = params.get("error")
+        self.db.mark_notification_done(notif_id, error=str(err) if err else None)
+        return {"ok": True}
+
+    def _nudges_due(self, _: dict[str, Any]) -> list[dict[str, Any]]:
+        return self.db.list_due_hour22_nudges()
+
+    def _nudge_sent(self, params: dict[str, Any]) -> dict[str, Any]:
+        user_id = str(params.get("user_id") or "").strip()
+        window_ts = int(params.get("window_ts") or 0)
+        if not user_id or window_ts <= 0:
+            raise ValueError("user_id and positive window_ts are required")
+        self.db.mark_nudge_sent(user_id, window_ts)
+        return {"ok": True}
+
+    def _alert_admin(self, params: dict[str, Any]) -> dict[str, Any]:
+        title = str(params.get("title") or "Cinemistou Alert")[:120]
+        message = str(params.get("message") or "")[:1000]
+        return {"sent": self.ntfy.notify_alert(title, message)}
 
 
 class _ThreadingUnixRPCServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):

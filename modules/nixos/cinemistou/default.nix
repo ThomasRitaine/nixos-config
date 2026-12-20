@@ -13,6 +13,8 @@ let
     pkgs.rsync
     pkgs.util-linux
     pkgs.ffmpeg-headless
+    pkgs.libarchive
+    pkgs.jq
   ];
 
   cinemistouMediaInner = pkgs.writeShellScriptBin "cinemistou-media-inner" ''
@@ -21,7 +23,7 @@ let
   '';
 
   cinemistouMedia = pkgs.writeShellScriptBin "cinemistou-media" ''
-    if [[ "$(${pkgs.coreutils}/bin/id -u)" -eq 1000 ]]; then
+    if [[ "$(${pkgs.coreutils}/bin/id -un)" == "app-manager" ]]; then
       exec ${cinemistouMediaInner}/bin/cinemistou-media-inner "$@"
     fi
     exec /run/wrappers/bin/sudo -n -u app-manager ${cinemistouMediaInner}/bin/cinemistou-media-inner "$@"

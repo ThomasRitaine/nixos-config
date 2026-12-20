@@ -1,0 +1,30 @@
+http:
+  routers:
+    cinemistou-bot-admin:
+      rule: "Host(`bot.cinemistou.com`) && PathPrefix(`/admin/action`)"
+      priority: 200
+      entryPoints:
+        - "websecure"
+      middlewares:
+        - "cinemistou-bot-admin-ratelimit@file"
+      service: "cinemistou-bot-gateway"
+
+    cinemistou-bot:
+      rule: "Host(`bot.cinemistou.com`)"
+      priority: 100
+      entryPoints:
+        - "websecure"
+      service: "cinemistou-bot-gateway"
+
+  middlewares:
+    cinemistou-bot-admin-ratelimit:
+      rateLimit:
+        average: 10
+        period: "1m"
+        burst: 5
+
+  services:
+    cinemistou-bot-gateway:
+      loadBalancer:
+        servers:
+          - url: "http://127.0.0.1:8788"

@@ -3,9 +3,11 @@
 
 from __future__ import annotations
 
+import datetime
 import hashlib
 import json
 import os
+import re
 import secrets
 import sqlite3
 import threading
@@ -22,6 +24,30 @@ ACTIVE_STATUSES = (
     "processing",
     "uploading",
 )
+SESSION_IDLE_RESET_SEC = 86400
+SESSION_MAX_TURNS = 30
+_PHONE_CHARS_RE = re.compile(r"^[\d+\s().-]+$")
+_PHONE_STRIP_RE = re.compile(r"[\s().-]+")
+
+
+def normalize_phone_id(raw: str) -> str:
+    """Normalize phone-like IDs to E.164 ('+33612345678') while preserving labels ('admin', 'alice')."""
+    text = (raw or "").strip()
+    if not text or not _PHONE_CHARS_RE.match(text):
+        return text
+    digits = re.sub(r"\D", "", text)
+    if len(digits) < 7:
+        return text
+    compact = _PHONE_STRIP_RE.sub("", text)
+    if compact.startswith("00"):
+        return "+" + compact[2:]
+    if compact.startswith("+"):
+        return compact
+    return "+" + compact
+
+
+def _utc_year_month(ts: int) -> str:
+    return datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc).strftime("%Y-%m")
 
 
 def sha256_hex(value: str) -> str:
@@ -118,6 +144,34 @@ class StateDB:
                     received_at INTEGER NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS chat_sessions (
+                    user_id TEXT PRIMARY KEY,
+                    conversation_id TEXT,
+                    last_user_msg_ts INTEGER NOT NULL,
+                    last_active_ts INTEGER NOT NULL,
+                    turn_count INTEGER NOT NULL DEFAULT 0,
+                    nudge_sent_for_window_ts INTEGER
+                );
+
+                CREATE TABLE IF NOT EXISTS outbound_monthly_quota (
+                    year_month TEXT PRIMARY KEY,
+                    sent_count INTEGER NOT NULL DEFAULT 0,
+                    warn_800_sent INTEGER NOT NULL DEFAULT 0,
+                    cap_900_sent INTEGER NOT NULL DEFAULT 0,
+                    updated_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS outbound_notifications (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    requester_id TEXT NOT NULL,
+                    request_id INTEGER,
+                    kind TEXT NOT NULL,
+                    message_text TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    sent_at INTEGER,
+                    error TEXT
+                );
+
                 CREATE TABLE IF NOT EXISTS audit_log (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     ts INTEGER NOT NULL,
@@ -129,6 +183,7 @@ class StateDB:
                 CREATE INDEX IF NOT EXISTS idx_candidates_expires ON candidates(expires_at);
                 CREATE INDEX IF NOT EXISTS idx_requests_status ON requests(status);
                 CREATE INDEX IF NOT EXISTS idx_approval_req ON approval_tokens(request_id);
+                CREATE INDEX IF NOT EXISTS idx_outbox_pending ON outbound_notifications(sent_at, id);
                 """
             )
 
@@ -143,6 +198,7 @@ class StateDB:
     # --- Users ---
 
     def add_user(self, user_id: str, name: str, channel: str = "wa") -> dict[str, Any]:
+        uid = normalize_phone_id(user_id)
         now = int(time.time())
         with self._lock:
             self.conn.execute(
@@ -151,17 +207,18 @@ class StateDB:
                 VALUES (?, ?, ?, ?)
                 ON CONFLICT(user_id) DO UPDATE SET channel=excluded.channel, name=excluded.name
                 """,
-                (user_id, channel, name, now),
+                (uid, channel, name, now),
             )
             row = self.conn.execute(
                 "SELECT user_id, channel, name, created_at FROM users WHERE user_id = ?",
-                (user_id,),
+                (uid,),
             ).fetchone()
         return dict(row)
 
     def remove_user(self, user_id: str) -> bool:
+        uid = normalize_phone_id(user_id)
         with self._lock:
-            cur = self.conn.execute("DELETE FROM users WHERE user_id = ?", (user_id,))
+            cur = self.conn.execute("DELETE FROM users WHERE user_id = ?", (uid,))
             return cur.rowcount > 0
 
     def list_users(self) -> list[dict[str, Any]]:
@@ -172,10 +229,11 @@ class StateDB:
         return [dict(r) for r in rows]
 
     def get_user(self, user_id: str) -> dict[str, Any] | None:
+        uid = normalize_phone_id(user_id)
         with self._lock:
             row = self.conn.execute(
                 "SELECT user_id, channel, name, created_at FROM users WHERE user_id = ?",
-                (user_id,),
+                (uid,),
             ).fetchone()
         return dict(row) if row else None
 
@@ -376,6 +434,8 @@ class StateDB:
         status: str | None = None,
         torrent_hash: str | None = None,
         error: str | None = None,
+        candidate: dict[str, Any] | None = None,
+        increment_retry: bool = False,
     ) -> dict[str, Any] | None:
         now = int(time.time())
         fields: list[str] = ["updated_at = ?"]
@@ -389,6 +449,11 @@ class StateDB:
         if error is not None:
             fields.append("error = ?")
             vals.append(error)
+        if candidate is not None:
+            fields.append("candidate_json = ?")
+            vals.append(json.dumps(candidate, ensure_ascii=False))
+        if increment_retry:
+            fields.append("retry_count = retry_count + 1")
         vals.append(request_id)
         with self._lock:
             self.conn.execute(
@@ -396,6 +461,26 @@ class StateDB:
                 vals,
             )
         return self.get_request(request_id)
+
+    def list_requests_by_status(self, statuses: tuple[str, ...]) -> list[dict[str, Any]]:
+        if not statuses:
+            return []
+        placeholders = ",".join("?" for _ in statuses)
+        with self._lock:
+            rows = self.conn.execute(
+                f"SELECT * FROM requests WHERE status IN ({placeholders}) ORDER BY id ASC",
+                list(statuses),
+            ).fetchall()
+            result: list[dict[str, Any]] = []
+            for row in rows:
+                subs = self.conn.execute(
+                    "SELECT requester_id FROM request_subscribers WHERE request_id = ?",
+                    (row["id"],),
+                ).fetchall()
+                item = self._decode_request(row)
+                item["subscribers"] = [s["requester_id"] for s in subs]
+                result.append(item)
+        return result
 
     def list_requests(
         self,
@@ -530,6 +615,324 @@ class StateDB:
             except Exception:
                 self.conn.execute("ROLLBACK")
                 raise
+
+    # --- Sessions, Outbound Quota & Notifications ---
+
+    def record_inbound_message(
+        self,
+        wamid: str,
+        user_id: str,
+        *,
+        now: int | None = None,
+    ) -> dict[str, Any]:
+        uid = normalize_phone_id(user_id)
+        ts = int(time.time()) if now is None else now
+        if not self.mark_wamid_seen(wamid):
+            return {"duplicate": True, "allowed": False}
+        user = self.get_user(uid)
+        if not user:
+            return {"duplicate": False, "allowed": False, "user": None}
+        with self._lock:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self.conn.execute(
+                    "SELECT * FROM chat_sessions WHERE user_id = ?",
+                    (uid,),
+                ).fetchone()
+                if row is None:
+                    self.conn.execute(
+                        """
+                        INSERT INTO chat_sessions (
+                            user_id, conversation_id, last_user_msg_ts, last_active_ts,
+                            turn_count, nudge_sent_for_window_ts
+                        ) VALUES (?, NULL, ?, ?, 0, NULL)
+                        """,
+                        (uid, ts, ts),
+                    )
+                else:
+                    conv_id = row["conversation_id"]
+                    turns = int(row["turn_count"] or 0)
+                    last_active = int(row["last_active_ts"] or 0)
+                    if (ts - last_active) > SESSION_IDLE_RESET_SEC or turns >= SESSION_MAX_TURNS:
+                        conv_id = None
+                        turns = 0
+                    self.conn.execute(
+                        """
+                        UPDATE chat_sessions
+                        SET conversation_id = ?,
+                            last_user_msg_ts = ?,
+                            last_active_ts = ?,
+                            turn_count = ?
+                        WHERE user_id = ?
+                        """,
+                        (conv_id, ts, ts, turns, uid),
+                    )
+                saved = self.conn.execute(
+                    "SELECT * FROM chat_sessions WHERE user_id = ?",
+                    (uid,),
+                ).fetchone()
+                self.conn.execute("COMMIT")
+                return {
+                    "duplicate": False,
+                    "allowed": True,
+                    "user": user,
+                    "session": dict(saved),
+                }
+            except Exception:
+                self.conn.execute("ROLLBACK")
+                raise
+
+    def get_session(self, user_id: str) -> dict[str, Any] | None:
+        uid = normalize_phone_id(user_id)
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT * FROM chat_sessions WHERE user_id = ?",
+                (uid,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def update_session(
+        self,
+        user_id: str,
+        *,
+        conversation_id: str | None,
+        increment_turn: bool = True,
+        now: int | None = None,
+    ) -> dict[str, Any]:
+        uid = normalize_phone_id(user_id)
+        ts = int(time.time()) if now is None else now
+        inc = 1 if increment_turn else 0
+        with self._lock:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self.conn.execute(
+                    "SELECT * FROM chat_sessions WHERE user_id = ?",
+                    (uid,),
+                ).fetchone()
+                if row is None:
+                    self.conn.execute(
+                        """
+                        INSERT INTO chat_sessions (
+                            user_id, conversation_id, last_user_msg_ts, last_active_ts,
+                            turn_count, nudge_sent_for_window_ts
+                        ) VALUES (?, ?, 0, ?, ?, NULL)
+                        """,
+                        (uid, conversation_id, ts, inc),
+                    )
+                else:
+                    self.conn.execute(
+                        """
+                        UPDATE chat_sessions
+                        SET conversation_id = ?,
+                            last_active_ts = ?,
+                            turn_count = turn_count + ?
+                        WHERE user_id = ?
+                        """,
+                        (conversation_id, ts, inc, uid),
+                    )
+                saved = self.conn.execute(
+                    "SELECT * FROM chat_sessions WHERE user_id = ?",
+                    (uid,),
+                ).fetchone()
+                self.conn.execute("COMMIT")
+                return dict(saved)
+            except Exception:
+                self.conn.execute("ROLLBACK")
+                raise
+
+    def reset_session(self, user_id: str) -> None:
+        uid = normalize_phone_id(user_id)
+        with self._lock:
+            self.conn.execute(
+                "UPDATE chat_sessions SET conversation_id = NULL, turn_count = 0 WHERE user_id = ?",
+                (uid,),
+            )
+
+    def reserve_outbound_quota(
+        self,
+        *,
+        warn_at: int = 800,
+        hard_cap: int = 900,
+        now: int | None = None,
+    ) -> dict[str, Any]:
+        ts = int(time.time()) if now is None else now
+        ym = _utc_year_month(ts)
+        with self._lock:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self.conn.execute(
+                    "SELECT sent_count, warn_800_sent, cap_900_sent FROM outbound_monthly_quota WHERE year_month = ?",
+                    (ym,),
+                ).fetchone()
+                if row is None:
+                    sent_count = 0
+                    prev_warn = 0
+                    prev_cap = 0
+                    self.conn.execute(
+                        """
+                        INSERT INTO outbound_monthly_quota (year_month, sent_count, warn_800_sent, cap_900_sent, updated_at)
+                        VALUES (?, 0, 0, 0, ?)
+                        """,
+                        (ym, ts),
+                    )
+                else:
+                    sent_count = int(row["sent_count"])
+                    prev_warn = int(row["warn_800_sent"])
+                    prev_cap = int(row["cap_900_sent"])
+
+                if sent_count >= hard_cap:
+                    self.conn.execute(
+                        "UPDATE outbound_monthly_quota SET cap_900_sent = 1, updated_at = ? WHERE year_month = ?",
+                        (ts, ym),
+                    )
+                    self.conn.execute("COMMIT")
+                    return {
+                        "allowed": False,
+                        "year_month": ym,
+                        "count": sent_count,
+                        "hard_cap": hard_cap,
+                        "notify_warn": False,
+                        "notify_cap": (prev_cap == 0),
+                    }
+
+                new_count = sent_count + 1
+                notify_warn = (prev_warn == 0 and new_count >= warn_at)
+                new_warn = 1 if (prev_warn or notify_warn) else 0
+                self.conn.execute(
+                    """
+                    UPDATE outbound_monthly_quota
+                    SET sent_count = ?, warn_800_sent = ?, updated_at = ?
+                    WHERE year_month = ?
+                    """,
+                    (new_count, new_warn, ts, ym),
+                )
+                self.conn.execute("COMMIT")
+                return {
+                    "allowed": True,
+                    "year_month": ym,
+                    "count": new_count,
+                    "hard_cap": hard_cap,
+                    "notify_warn": notify_warn,
+                    "notify_cap": False,
+                }
+            except Exception:
+                self.conn.execute("ROLLBACK")
+                raise
+
+    def get_outbound_quota(self, *, now: int | None = None) -> dict[str, Any]:
+        ts = int(time.time()) if now is None else now
+        ym = _utc_year_month(ts)
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT year_month, sent_count, warn_800_sent, cap_900_sent, updated_at FROM outbound_monthly_quota WHERE year_month = ?",
+                (ym,),
+            ).fetchone()
+        if not row:
+            return {"year_month": ym, "count": 0, "warn_800_sent": False, "cap_900_sent": False}
+        return {
+            "year_month": str(row["year_month"]),
+            "count": int(row["sent_count"]),
+            "warn_800_sent": bool(row["warn_800_sent"]),
+            "cap_900_sent": bool(row["cap_900_sent"]),
+        }
+
+    def enqueue_notification(
+        self,
+        requester_id: str,
+        message_text: str,
+        *,
+        request_id: int | None = None,
+        kind: str = "ready",
+    ) -> int:
+        uid = normalize_phone_id(requester_id)
+        now = int(time.time())
+        with self._lock:
+            cur = self.conn.execute(
+                """
+                INSERT INTO outbound_notifications (requester_id, request_id, kind, message_text, created_at, sent_at, error)
+                VALUES (?, ?, ?, ?, ?, NULL, NULL)
+                """,
+                (uid, request_id, kind, message_text, now),
+            )
+            return int(cur.lastrowid)
+
+    def list_pending_notifications(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self.conn.execute(
+                """
+                SELECT n.id, n.requester_id, n.request_id, n.kind, n.message_text, n.created_at,
+                       s.last_user_msg_ts
+                FROM outbound_notifications n
+                LEFT JOIN chat_sessions s ON s.user_id = n.requester_id
+                WHERE n.sent_at IS NULL
+                ORDER BY n.id ASC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def mark_notification_done(
+        self,
+        notif_id: int,
+        *,
+        error: str | None = None,
+        now: int | None = None,
+    ) -> None:
+        ts = int(time.time()) if now is None else now
+        with self._lock:
+            self.conn.execute(
+                "UPDATE outbound_notifications SET sent_at = ?, error = ? WHERE id = ?",
+                (ts, error, notif_id),
+            )
+
+    def list_due_hour22_nudges(
+        self,
+        *,
+        now: int | None = None,
+        min_age_sec: int = 22 * 3600,
+        max_age_sec: int = 23 * 3600 + 45 * 60,
+    ) -> list[dict[str, Any]]:
+        ts = int(time.time()) if now is None else now
+        placeholders = ",".join("?" for _ in ACTIVE_STATUSES)
+        with self._lock:
+            rows = self.conn.execute(
+                f"""
+                SELECT s.user_id, s.last_user_msg_ts, r.title
+                FROM chat_sessions s
+                JOIN request_subscribers sub ON sub.requester_id = s.user_id
+                JOIN requests r ON r.id = sub.request_id
+                WHERE r.status IN ({placeholders})
+                  AND (? - s.last_user_msg_ts) >= ?
+                  AND (? - s.last_user_msg_ts) <= ?
+                  AND (s.nudge_sent_for_window_ts IS NULL OR s.nudge_sent_for_window_ts < s.last_user_msg_ts)
+                ORDER BY s.user_id, r.id
+                """,
+                [*ACTIVE_STATUSES, ts, min_age_sec, ts, max_age_sec],
+            ).fetchall()
+        grouped: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            uid = str(row["user_id"])
+            entry = grouped.get(uid)
+            if entry is None:
+                entry = {
+                    "user_id": uid,
+                    "last_user_msg_ts": int(row["last_user_msg_ts"]),
+                    "titles": [],
+                }
+                grouped[uid] = entry
+            title = str(row["title"])
+            if title not in entry["titles"]:
+                entry["titles"].append(title)
+        return list(grouped.values())
+
+    def mark_nudge_sent(self, user_id: str, window_ts: int) -> None:
+        uid = normalize_phone_id(user_id)
+        with self._lock:
+            self.conn.execute(
+                "UPDATE chat_sessions SET nudge_sent_for_window_ts = ? WHERE user_id = ?",
+                (int(window_ts), uid),
+            )
 
     @staticmethod
     def _decode_request(row: sqlite3.Row) -> dict[str, Any]:

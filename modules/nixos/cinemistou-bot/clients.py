@@ -582,6 +582,16 @@ class QBittorrentClient:
         raw = self._docker_curl([f"http://127.0.0.1:8080/api/v2/torrents/info?{q}"])
         return json.loads(raw.decode("utf-8") or "[]")
 
+    def find_torrent_by_tag(self, tag: str) -> dict[str, Any] | None:
+        want = tag.strip()
+        if not want:
+            return None
+        for t in self.list_bot_torrents():
+            tags = [part.strip() for part in str(t.get("tags") or "").split(",") if part.strip()]
+            if want in tags:
+                return t
+        return None
+
     def delete_dead_zero_byte_torrent(self, torrent_hash: str) -> None:
         """Private-tracker H&R invariant: refuse deletion unless bot-owned AND 0 bytes downloaded."""
         torrents = self.list_bot_torrents()
@@ -603,6 +613,102 @@ class QBittorrentClient:
                 "http://127.0.0.1:8080/api/v2/torrents/delete",
             ]
         )
+
+
+class BazarrClient:
+    """Best-effort Bazarr API client for post-ingest subtitle sync and search."""
+
+    def __init__(
+        self,
+        resolver: DockerResolver,
+        secrets: SecretLoader,
+        *,
+        container: str = "bazarr",
+        port: int = 6767,
+    ) -> None:
+        self.resolver = resolver
+        self.secrets = secrets
+        self.container = container
+        self.port = port
+
+    def _base_url(self) -> str:
+        return f"http://{self.resolver.get_ip(self.container)}:{self.port}"
+
+    def _form_request(self, path: str, method: str, fields: dict[str, Any], timeout: float = 20.0) -> None:
+        key = self.secrets.bazarr_key()
+        if not key:
+            raise RuntimeError("Missing Bazarr API key")
+        data = urllib.parse.urlencode({k: str(v) for k, v in fields.items()}).encode("utf-8")
+        req = urllib.request.Request(
+            f"{self._base_url()}{path}",
+            data=data,
+            headers={
+                "X-Api-Key": key,
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+            method=method,
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            resp.read()
+
+    def sync_and_search_movie(self, radarr_id: int) -> bool:
+        try:
+            self._form_request("/api/system/tasks", "POST", {"taskid": "update_movies"})
+            self._form_request("/api/movies", "PATCH", {"radarrid": radarr_id, "action": "scan-disk"})
+            self._form_request("/api/movies", "PATCH", {"radarrid": radarr_id, "action": "search-missing"})
+            return True
+        except Exception:
+            self.resolver.invalidate(self.container)
+            return False
+
+    def sync_and_search_series(self, sonarr_id: int) -> bool:
+        try:
+            self._form_request("/api/system/tasks", "POST", {"taskid": "update_series"})
+            self._form_request("/api/series", "PATCH", {"seriesid": sonarr_id, "action": "scan-disk"})
+            self._form_request("/api/series", "PATCH", {"seriesid": sonarr_id, "action": "search-missing"})
+            return True
+        except Exception:
+            self.resolver.invalidate(self.container)
+            return False
+
+
+class FoldingAtHomeController:
+    """Pause/resume the foldingathome Docker container during heavy CPU transcodes."""
+
+    def __init__(self, container: str = "foldingathome") -> None:
+        self.container = container
+
+    def is_running(self) -> bool:
+        proc = subprocess.run(
+            ["docker", "inspect", "-f", "{{.State.Running}}", self.container],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        return proc.returncode == 0 and proc.stdout.strip().lower() == "true"
+
+    def stop(self) -> bool:
+        if not self.is_running():
+            return False
+        proc = subprocess.run(
+            ["docker", "stop", "--time", "15", self.container],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        return proc.returncode == 0
+
+    def start(self) -> bool:
+        proc = subprocess.run(
+            ["docker", "start", self.container],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        return proc.returncode == 0
 
 
 class NtfyClient:
