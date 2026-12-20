@@ -263,7 +263,6 @@ in
         X11Forwarding no
         AllowAgentForwarding no
         PermitTTY no
-        PermitUserEnvironment no
         ForceCommand ${fleetAgentDispatch}/bin/fleet-agent-dispatch
     '';
 
