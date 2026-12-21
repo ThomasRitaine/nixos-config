@@ -14,6 +14,7 @@
 
   services.nginx = {
     enable = true;
+    recommendedTlsSettings = true;
     virtualHosts."phoenix86-thomas.ritaine.com" = {
       forceSSL = true;
       sslCertificate = config.age.secrets."cloudflare-origin-cert".path;
@@ -23,14 +24,6 @@
       locations."/" = {
         tryFiles = "$uri $uri/ =404";
       };
-
-      extraConfig = ''
-        ssl_protocols TLSv1.2 TLSv1.3;
-        ssl_prefer_server_ciphers on;
-        ssl_ciphers ECDHE-RSA-AES256-GCM-SHA512:DHE-RSA-AES256-GCM-SHA512:ECDHE-RSA-AES256-GCM-SHA384:DHE-RSA-AES256-GCM-SHA384;
-        ssl_session_timeout 10m;
-        ssl_session_cache shared:SSL:10m;
-      '';
     };
   };
 
