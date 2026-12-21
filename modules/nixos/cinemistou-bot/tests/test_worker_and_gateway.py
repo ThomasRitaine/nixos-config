@@ -684,6 +684,8 @@ class TestWorkerAndHRInvariant(unittest.TestCase):
         self.assertEqual(normalize_stream_lang("und", "VFF 5.1 AC3"), "fra")
         self.assertEqual(normalize_stream_lang("und", "TrueFrench"), "fra")
         self.assertEqual(normalize_stream_lang("und", "VO English"), "eng")
+        self.assertEqual(normalize_stream_lang("und", "VO"), "und")
+        self.assertEqual(normalize_stream_lang("und", "VO Japanese"), "jpn")
         self.assertEqual(normalize_stream_lang("jap", ""), "jpn")
 
         self.assertTrue(check_audio_tracks({"eng", "fra"}, original_lang="eng", requested_lang="french", track_count=2)[0])

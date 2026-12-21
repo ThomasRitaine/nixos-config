@@ -434,7 +434,7 @@ probe_media_meta() {
       def infertitle($title):
         (($title // "") | ascii_upcase) as $t |
         if ($t | test("(^|[^A-Z0-9])(VFF|TRUEFRENCH|VF2|FR2|VFI|VOF|VFB|VFQ|VF|VQ|FRENCH|FRAN[CÇç]AIS|FRA|FRE|FR)([^A-Z0-9]|$)")) then "fra"
-        elif ($t | test("(^|[^A-Z0-9])(ENGLISH|ENG|VO|EN)([^A-Z0-9]|$)")) then "eng"
+        elif ($t | test("(^|[^A-Z0-9])(ENGLISH|ENG|EN)([^A-Z0-9]|$)")) then "eng"
         elif ($t | test("(^|[^A-Z0-9])(JAPANESE|JAP|JPN)([^A-Z0-9]|$)")) then "jpn"
         elif ($t | test("(^|[^A-Z0-9])(KOREAN|KOR)([^A-Z0-9]|$)")) then "kor"
         elif ($t | test("(^|[^A-Z0-9])(SPANISH|ESP|SPA)([^A-Z0-9]|$)")) then "spa"

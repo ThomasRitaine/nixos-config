@@ -65,7 +65,7 @@ _TITLE_LANG_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     (
         re.compile(
-            r"(?<![A-Za-z0-9])(?:ENGLISH|ENG|VO|EN)(?![A-Za-z0-9])",
+            r"(?<![A-Za-z0-9])(?:ENGLISH|ENG|EN)(?![A-Za-z0-9])",
             re.IGNORECASE,
         ),
         "eng",
