@@ -161,5 +161,12 @@ in
     '';
   };
 
-  services.restic.backups.daily.paths = [ "/var/lib/headscale" ];
+  resticSqliteBackups.headscale = "/var/lib/headscale/db.sqlite";
+  services.restic.backups.daily = {
+    paths = [ "/var/lib/headscale" ];
+    exclude = [
+      "/var/lib/headscale/db.sqlite"
+      "/var/lib/headscale/db.sqlite-*"
+    ];
+  };
 }

@@ -71,5 +71,12 @@ in
     ];
   });
 
-  services.restic.backups.daily.paths = [ hassDir ];
+  resticSqliteBackups.home-assistant = "${hassDir}/home-assistant_v2.db";
+  services.restic.backups.daily = {
+    paths = [ hassDir ];
+    exclude = [
+      "${hassDir}/home-assistant_v2.db"
+      "${hassDir}/home-assistant_v2.db-*"
+    ];
+  };
 }

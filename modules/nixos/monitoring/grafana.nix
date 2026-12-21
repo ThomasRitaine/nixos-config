@@ -88,5 +88,12 @@ in
       '';
     };
 
-  services.restic.backups.daily.paths = [ "/var/lib/grafana" ];
+  resticSqliteBackups.grafana = "/var/lib/grafana/data/grafana.db";
+  services.restic.backups.daily = {
+    paths = [ "/var/lib/grafana" ];
+    exclude = [
+      "/var/lib/grafana/data/grafana.db"
+      "/var/lib/grafana/data/grafana.db-*"
+    ];
+  };
 }

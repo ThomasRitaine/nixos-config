@@ -6,8 +6,24 @@
   ...
 }:
 
+let
+  hasSqliteBackups = config.resticSqliteBackups != { };
+  sqliteEntries = lib.mapAttrsToList (name: path: "${name}=${path}") config.resticSqliteBackups;
+  sqliteBackupPath = lib.makeBinPath [
+    pkgs.coreutils
+    pkgs.sqlite
+    pkgs.util-linux
+  ];
+in
 {
-  users.groups.restic = { };
+  options.resticSqliteBackups = lib.mkOption {
+    type = lib.types.attrsOf lib.types.str;
+    default = { };
+    description = "Map of label to SQLite database path snapshotted online via `sqlite3 .backup` before Restic runs.";
+  };
+
+  config = {
+    users.groups.restic = { };
 
   age.secrets = {
     restic-s3-creds = {
@@ -82,9 +98,11 @@
     passwordFile = config.age.secrets.restic-password.path;
     repositoryFile = "/run/restic/repo_url";
 
-    paths = lib.mkIf enableAppBackup [
-      "/home/app-manager/applications"
-    ];
+    paths =
+      lib.optionals enableAppBackup [
+        "/home/app-manager/applications"
+      ]
+      ++ lib.optional hasSqliteBackups "/run/restic/sqlite-backups";
 
     exclude = lib.mkIf enableAppBackup [
       "*.tar.gz"
@@ -102,6 +120,18 @@
       BASE_URL=$(cat ${config.age.secrets.restic-s3-endpoint.path} | xargs)
       echo "s3:''${BASE_URL}/${config.networking.hostName}" > /run/restic/repo_url
 
+      ${lib.optionalString hasSqliteBackups ''
+        # Snapshot live SQLite databases online before Restic reads the filesystem
+        rm -f /run/restic/sqlite-backup.failed
+        echo "[$(date "+%Y-%m-%d %H:%M:%S")] [INFO] Starting online SQLite backups..."
+        if ! PATH="${sqliteBackupPath}" ${pkgs.bash}/bin/bash ${./sqlite-backup.sh} ${lib.escapeShellArgs sqliteEntries}; then
+          touch /run/restic/sqlite-backup.failed
+          echo "[$(date "+%Y-%m-%d %H:%M:%S")] [ERROR] One or more SQLite backups failed! Proceeding with remaining paths; service will fail after backup."
+        else
+          echo "[$(date "+%Y-%m-%d %H:%M:%S")] [INFO] Online SQLite backups completed successfully."
+        fi
+      ''}
+
       ${lib.optionalString enableAppBackup ''
         # Trigger the SQL dump service synchronously before Restic starts reading the filesystem
         echo "[$(date "+%Y-%m-%d %H:%M:%S")] [INFO] Starting automated SQL export..."
@@ -111,6 +141,15 @@
           echo "[$(date "+%Y-%m-%d %H:%M:%S")] [INFO] SQL export completed successfully."
         fi
       ''}
+    '';
+
+    backupCleanupCommand = lib.mkIf hasSqliteBackups ''
+      rm -rf /run/restic/sqlite-backups
+      if [ -f /run/restic/sqlite-backup.failed ]; then
+        rm -f /run/restic/sqlite-backup.failed
+        echo "[$(date "+%Y-%m-%d %H:%M:%S")] [ERROR] Failing restic-backups-daily because one or more online SQLite backups failed." >&2
+        exit 1
+      fi
     '';
 
     extraBackupArgs = [
@@ -153,5 +192,6 @@
       StandardOutput = "journal";
       StandardError = "journal";
     };
+  };
   };
 }

@@ -122,8 +122,15 @@ in
     5353 # mDNS / Zeroconf
   ];
 
-  services.restic.backups.daily.paths = [
-    "/var/lib/hass"
-    "/var/lib/zwave-js"
-  ];
+  resticSqliteBackups.home-assistant = "${hassDir}/home-assistant_v2.db";
+  services.restic.backups.daily = {
+    paths = [
+      "/var/lib/hass"
+      "/var/lib/zwave-js"
+    ];
+    exclude = [
+      "${hassDir}/home-assistant_v2.db"
+      "${hassDir}/home-assistant_v2.db-*"
+    ];
+  };
 }

@@ -29,6 +29,14 @@ in
     '';
   };
 
-  # Backup
-  services.restic.backups.daily.paths = [ "/var/lib/beszel-hub" ];
+  # DynamicUser=true stores state in /var/lib/private/beszel-hub (/var/lib/beszel-hub is a
+  # symlink that Restic does not dereference). Snapshot data.db online and exclude live/ephemeral DBs.
+  resticSqliteBackups.beszel-hub = "/var/lib/private/beszel-hub/beszel_data/data.db";
+  services.restic.backups.daily = {
+    paths = [ "/var/lib/private/beszel-hub" ];
+    exclude = [
+      "/var/lib/private/beszel-hub/beszel_data/*.db"
+      "/var/lib/private/beszel-hub/beszel_data/*.db-*"
+    ];
+  };
 }
