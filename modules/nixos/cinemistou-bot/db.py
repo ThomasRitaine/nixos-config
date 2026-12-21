@@ -414,6 +414,7 @@ class StateDB:
         external_id: int,
         season_number: int | None,
         requested_lang: str,
+        episode_number: int | None = None,
     ) -> dict[str, Any] | None:
         placeholders = ",".join("?" for _ in ACTIVE_STATUSES)
         params: list[Any] = [media_type, external_id, requested_lang, *ACTIVE_STATUSES]
@@ -426,13 +427,17 @@ class StateDB:
             f"SELECT * FROM requests "
             f"WHERE media_type = ? AND external_id = ? AND {season_clause} "
             f"AND requested_lang = ? AND status IN ({placeholders}) "
-            f"ORDER BY id DESC LIMIT 1"
+            f"ORDER BY id DESC"
         )
         with self._lock:
-            row = self.conn.execute(query, params).fetchone()
-        if not row:
-            return None
-        return self._decode_request(row)
+            rows = self.conn.execute(query, params).fetchall()
+        for row in rows:
+            decoded = self._decode_request(row)
+            target = (decoded.get("candidate") or {}).get("_target") or {}
+            existing_ep = target.get("episode_number")
+            if existing_ep is None or existing_ep == episode_number:
+                return decoded
+        return None
 
     def create_request(
         self,

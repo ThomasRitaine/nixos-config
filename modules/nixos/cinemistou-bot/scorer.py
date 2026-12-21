@@ -55,6 +55,23 @@ _RE_FRENCH_GENERIC = _tok(r"FRENCH|FRA|FRE")
 _RE_MULTI = _tok(r"MULTI|DUAL(?:[\s._-]?AUDIO)?")
 _RE_FULL_SEASON = _tok(r"S\d{1,2}(?:[\s._-]*(?:COMPLETE|INTEGRALE))?|COMPLETE|INTEGRALE")
 _RE_EPISODE = _tok(r"S\d{1,2}[\s._-]?E\d{1,3}")
+_RE_WRONG_SERIES_REJECTION = re.compile(
+    r"unknown series|wrong series|invalid season or episode", re.IGNORECASE
+)
+_RE_MULTI_SEASON_RANGE = re.compile(
+    r"(?<![A-Za-z0-9])S(\d{1,2})\s*[-\u2013]\s*(?:S(\d{1,2})(?![0-9])|(\d{1,2})(?![A-Za-z0-9]|\.\d(?!\d{2,3}p(?![A-Za-z0-9]))))",
+    re.IGNORECASE,
+)
+_RE_SEASON_TOKEN = re.compile(
+    r"(?<![A-Za-z0-9])S(\d{1,2})(?![A-Za-z0-9])"
+    r"|(?<![A-Za-z0-9])S(\d{1,2})[._ -]?E\d{1,3}"
+    r"|(?<![A-Za-z0-9])(?:Season|Saison)[\s._-]*(\d{1,2})(?![0-9])",
+    re.IGNORECASE,
+)
+_RE_EP_RANGE = re.compile(
+    r"(?<![A-Za-z0-9])S(\d{1,2})[._ -]?E(\d{1,3})\s*[-\u2013]\s*(?:E(\d{1,3})(?![0-9])|(\d{1,2})(?![A-Za-z0-9]|\.\d(?!\d{2,3}p(?![A-Za-z0-9]))))",
+    re.IGNORECASE,
+)
 
 _GIB = 1024.0 ** 3
 _MIB = 1024.0 ** 2
@@ -297,6 +314,73 @@ def _is_full_season(title: str, release: dict[str, Any]) -> bool:
     return bool(_RE_FULL_SEASON.search(title))
 
 
+def _is_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _season_matches_expected(title: str, release: dict[str, Any], expected_season: int) -> bool:
+    # Reject multi-season packs (e.g. S01-S08) when a single season is requested
+    # so approval gates, size envelopes, and season-folder ingest cannot be bypassed.
+    for m in _RE_MULTI_SEASON_RANGE.finditer(title):
+        s1 = int(m.group(1))
+        s2 = int(m.group(2) or m.group(3))
+        if s2 > s1:
+            return False
+
+    mapped_season = release.get("mappedSeasonNumber")
+    if not _is_int(mapped_season):
+        mapped_season = release.get("seasonNumber")
+    if _is_int(mapped_season) and mapped_season != expected_season:
+        return False
+
+    found_seasons: set[int] = set()
+    for m in _RE_SEASON_TOKEN.finditer(title):
+        tok = m.group(1) or m.group(2) or m.group(3)
+        if tok is not None:
+            found_seasons.add(int(tok))
+    if found_seasons and expected_season not in found_seasons:
+        return False
+    return True
+
+
+def _episode_matches_expected(
+    title: str,
+    release: dict[str, Any],
+    expected_season: int | None,
+    expected_episode: int,
+) -> bool:
+    ep_nums = release.get("mappedEpisodeNumbers")
+    if not isinstance(ep_nums, list) or not ep_nums:
+        ep_nums = release.get("episodeNumbers")
+    if isinstance(ep_nums, list) and ep_nums:
+        parsed = [int(x) for x in ep_nums if _is_int(x)]
+        if parsed:
+            return expected_episode in parsed
+
+    if expected_season is not None:
+        if re.search(
+            rf"(?<![A-Za-z0-9])S0*{expected_season}(?:[._ -]?E\d{{1,3}})*[._ -]?E0*{expected_episode}(?!\d)",
+            title,
+            re.IGNORECASE,
+        ):
+            return True
+        for m in _RE_EP_RANGE.finditer(title):
+            s_num = int(m.group(1))
+            e1 = int(m.group(2))
+            e2 = int(m.group(3) or m.group(4))
+            if s_num == expected_season and e2 >= e1 and (e2 - e1) <= 10 and e1 <= expected_episode <= e2:
+                return True
+        return False
+
+    return bool(
+        re.search(
+            rf"(?<![A-Za-z0-9])S\d{{1,2}}(?:[._ -]?E\d{{1,3}})*[._ -]?E0*{expected_episode}(?!\d)",
+            title,
+            re.IGNORECASE,
+        )
+    )
+
+
 def score_releases(
     releases: list[dict[str, Any]],
     *,
@@ -312,6 +396,9 @@ def score_releases(
     min_seeders: int = 2,
     allow_oversized: bool = False,
     limit: int = 5,
+    expected_series_id: int | None = None,
+    expected_season: int | None = None,
+    expected_episode: int | None = None,
 ) -> dict[str, Any]:
     """Filter and rank Radarr/Sonarr /api/v3/release entries deterministically."""
     if requested_lang not in VALID_REQUESTED_LANGS:
@@ -334,9 +421,15 @@ def score_releases(
     def bump(reason: str) -> None:
         rejected[reason] = rejected.get(reason, 0) + 1
 
+    if expected_episode is not None:
+        want_full_season = False
+
     pass1: list[dict[str, Any]] = []
     pass2: list[dict[str, Any]] = []
     pass3: list[dict[str, Any]] = []
+    pack_pass1: list[dict[str, Any]] = []
+    pack_pass2: list[dict[str, Any]] = []
+    pack_pass3: list[dict[str, Any]] = []
     fallback_found: set[str] = set()
     low_seeder_hits = 0
 
@@ -351,6 +444,26 @@ def score_releases(
         if protocol != "torrent":
             bump("non_torrent")
             continue
+
+        if media_type == "series":
+            if expected_series_id is not None:
+                mapped_sid = rel.get("mappedSeriesId")
+                if not _is_int(mapped_sid) or mapped_sid <= 0:
+                    mapped_sid = rel.get("seriesId")
+                if _is_int(mapped_sid) and mapped_sid > 0 and mapped_sid != expected_series_id:
+                    bump("wrong_series")
+                    continue
+                rejections = rel.get("rejections") or []
+                if isinstance(rejections, list) and any(
+                    _RE_WRONG_SERIES_REJECTION.search(str(r)) for r in rejections
+                ):
+                    bump("wrong_series")
+                    continue
+            if expected_season is not None and not _season_matches_expected(
+                raw_title, rel, expected_season
+            ):
+                bump("wrong_season")
+                continue
 
         if _RE_CAM.search(raw_title):
             bump("cam")
@@ -376,6 +489,13 @@ def score_releases(
 
         size_gb = size_bytes / _GIB
         full_season = media_type == "series" and _is_full_season(raw_title, rel)
+        is_pack_for_episode = False
+        if media_type == "series" and expected_episode is not None:
+            if full_season:
+                is_pack_for_episode = True
+            elif not _episode_matches_expected(raw_title, rel, expected_season, expected_episode):
+                bump("wrong_episode")
+                continue
         ep_count = (
             1
             if media_type == "movie"
@@ -512,6 +632,7 @@ def score_releases(
             "seeders": seeders,
             "leechers": int(rel.get("leechers") or 0),
             "full_season": full_season,
+            "season_pack_for_episode": is_pack_for_episode,
             "episode_count": ep_count,
             "seasons_requested": seasons_requested,
             "needs_downscale": res > 1080 or codec_name in ("av1", "legacy"),
@@ -533,7 +654,14 @@ def score_releases(
             },
         }
 
-        if tier == 1:
+        if is_pack_for_episode:
+            if tier == 1:
+                pack_pass1.append(entry)
+            elif tier == 2:
+                pack_pass2.append(entry)
+            else:
+                pack_pass3.append(entry)
+        elif tier == 1:
             pass1.append(entry)
         elif tier == 2:
             pass2.append(entry)
@@ -549,6 +677,15 @@ def score_releases(
     elif pass3:
         chosen = pass3
         tier_used = f"pass3_720p_{requested_lang}"
+    elif pack_pass1:
+        chosen = pack_pass1
+        tier_used = f"pass1_1080p_{requested_lang}_pack_fallback"
+    elif pack_pass2:
+        chosen = pack_pass2
+        tier_used = f"pass2_downscale_{requested_lang}_pack_fallback"
+    elif pack_pass3:
+        chosen = pack_pass3
+        tier_used = f"pass3_720p_{requested_lang}_pack_fallback"
     else:
         chosen = []
         tier_used = "none"
@@ -579,6 +716,7 @@ def to_public_candidate(cand: dict[str, Any], token: str, ttl_sec: int) -> dict[
         "mb_per_min": cand["mb_per_min"],
         "seeders": cand["seeders"],
         "full_season": cand["full_season"],
+        "season_pack_for_episode": bool(cand.get("season_pack_for_episode", False)),
         "episode_count": cand["episode_count"],
         "needs_downscale": cand["needs_downscale"],
         "requires_approval": cand["requires_approval"],

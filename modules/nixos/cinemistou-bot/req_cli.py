@@ -16,7 +16,7 @@ DEFAULT_SOCK_PATH = "/run/cinemistou-req/reqd.sock"
 def rpc_call(method: str, params: dict[str, Any] | None = None, sock_path: str | None = None) -> Any:
     path = sock_path or os.environ.get("CINEMISTOU_SOCK_PATH", DEFAULT_SOCK_PATH)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-        sock.settimeout(120.0)
+        sock.settimeout(320.0)
         sock.connect(path)
         payload = (json.dumps({"method": method, "params": params or {}}) + "\n").encode("utf-8")
         sock.sendall(payload)
@@ -77,6 +77,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("external_id", type=int)
     sp.add_argument("--lang", required=True, choices=("original", "french", "french-only", "vostfr"))
     sp.add_argument("--season", type=int, default=None)
+    sp.add_argument("--episode", type=int, default=None)
+    sp.add_argument("--replace-existing", action="store_true")
     sp.add_argument("--seasons-count", type=int, default=1)
     sp.add_argument("--allow-low-seeders", action="store_true")
     sp.add_argument("--dry-run", action="store_true")
@@ -149,6 +151,8 @@ def main(argv: list[str] | None = None) -> int:
                     "external_id": args.external_id,
                     "requested_lang": args.lang,
                     "season_number": args.season,
+                    "episode_number": args.episode,
+                    "replace_existing": args.replace_existing,
                     "seasons_count": args.seasons_count,
                     "allow_low_seeders": args.allow_low_seeders,
                     "dry_run": args.dry_run,

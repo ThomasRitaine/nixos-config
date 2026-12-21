@@ -535,6 +535,7 @@ class ReqService:
                 results = exact
         results = results[:8]
         jf_available = self.jellyfin.is_configured()
+        arr_enrich_budget = 2
         for r in results:
             jf_hit = None
             if jf_available and r.get("external_id"):
@@ -553,6 +554,26 @@ class ReqService:
             r["cinemistou_url"] = str((jf_hit or {}).get("cinemistou_url") or "")
             if jf_hit:
                 r["has_file"] = True
+            if arr_enrich_budget > 0 and r["media_type"] == "series" and r.get("in_arr") and r.get("external_id"):
+                details = r.get("season_details") or []
+                if details and all(int(d.get("episode_count") or 0) == 0 for d in details):
+                    arr_enrich_budget -= 1
+                    try:
+                        full = self.sonarr.get_series_by_tvdb(int(r["external_id"]))
+                        counts = {
+                            int(s.get("seasonNumber") or 0): int(
+                                ((s.get("statistics") or {}).get("totalEpisodeCount")) or 0
+                            )
+                            for s in ((full or {}).get("seasons") or [])
+                            if int(s.get("seasonNumber") or 0) > 0
+                        }
+                        if counts:
+                            for d in details:
+                                sn = int(d.get("season_number") or 0)
+                                if sn in counts:
+                                    d["episode_count"] = counts[sn]
+                    except Exception:
+                        pass
         return results
 
     def _check_library(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -654,6 +675,18 @@ class ReqService:
         season_number = params.get("season_number")
         if season_number is not None:
             season_number = int(season_number)
+        episode_number = params.get("episode_number")
+        if episode_number is not None:
+            if isinstance(episode_number, bool):
+                raise ValueError("episode_number must be a positive integer")
+            episode_number = int(episode_number)
+            if episode_number <= 0:
+                raise ValueError("episode_number must be a positive integer")
+            if media_type != "series":
+                raise ValueError("episode_number is only valid for series")
+        replace_existing = bool(params.get("replace_existing"))
+        if replace_existing and media_type != "series":
+            raise ValueError("replace_existing is only valid for series")
         seasons_count = max(1, int(params.get("seasons_count") or 1))
         allow_low_seeders = bool(params.get("allow_low_seeders"))
         dry_run = bool(params.get("dry_run"))
@@ -713,7 +746,19 @@ class ReqService:
                     if cnt > 0:
                         season_ep_count = cnt
                     break
-            raw_releases = self.sonarr.get_releases(arr_id, season_number=season_number)
+            if episode_number is not None:
+                eps = self.sonarr.get_episodes(arr_id, season_number=season_number)
+                ep_row = next(
+                    (e for e in eps if int(e.get("episodeNumber") or -1) == episode_number),
+                    None,
+                )
+                if not ep_row:
+                    raise ValueError(
+                        f"Episode S{season_number:02d}E{episode_number:02d} not found for {title}"
+                    )
+                raw_releases = self.sonarr.get_releases(arr_id, episode_id=int(ep_row["id"]))
+            else:
+                raw_releases = self.sonarr.get_releases(arr_id, season_number=season_number)
 
         scored = score_releases(
             raw_releases,
@@ -723,12 +768,52 @@ class ReqService:
             runtime_min=runtime_min,
             indexer_map=idx_map,
             is_anime=is_anime,
-            want_full_season=(media_type == "series" and season_number is not None),
+            want_full_season=(media_type == "series" and season_number is not None and episode_number is None),
             seasons_requested=seasons_count,
             season_episode_count=season_ep_count,
             min_seeders=1 if allow_low_seeders else 2,
             limit=5,
+            expected_series_id=arr_id if media_type == "series" else None,
+            expected_season=season_number if media_type == "series" else None,
+            expected_episode=episode_number if media_type == "series" else None,
         )
+
+        # Single-episode fallback: if no single-episode torrent passed, search the season pack list.
+        if media_type == "series" and episode_number is not None and not scored["candidates"]:
+            season_raw = self.sonarr.get_releases(arr_id, season_number=season_number)
+            seen_keys = {
+                str(r.get("guid") or r.get("infoHash") or f"{r.get('title')}|{r.get('size')}")
+                for r in raw_releases
+            }
+            merged = list(raw_releases) + [
+                r
+                for r in season_raw
+                if str(r.get("guid") or r.get("infoHash") or f"{r.get('title')}|{r.get('size')}") not in seen_keys
+            ]
+            scored = score_releases(
+                merged,
+                media_type=media_type,
+                original_lang=orig_lang,
+                requested_lang=requested_lang,
+                runtime_min=runtime_min,
+                indexer_map=idx_map,
+                is_anime=is_anime,
+                want_full_season=False,
+                seasons_requested=seasons_count,
+                season_episode_count=season_ep_count,
+                min_seeders=1 if allow_low_seeders else 2,
+                limit=5,
+                expected_series_id=arr_id,
+                expected_season=season_number,
+                expected_episode=episode_number,
+            )
+
+        if episode_number is not None or replace_existing:
+            target_meta: dict[str, Any] = {"replace_existing": replace_existing}
+            if episode_number is not None:
+                target_meta["episode_number"] = episode_number
+            for cand in scored["candidates"]:
+                cand["_target"] = dict(target_meta)
 
         ttl_sec = 1800
         tokens = self.db.mint_candidates(
@@ -760,6 +845,8 @@ class ReqService:
                 "runtime_min": runtime_min,
                 "requested_lang": requested_lang,
                 "season_number": season_number,
+                "episode_number": episode_number,
+                "replace_existing": replace_existing,
                 "seasons_count": seasons_count,
             },
             "tier_used": scored["tier_used"],
@@ -800,6 +887,7 @@ class ReqService:
             raise ValueError("Candidate token is invalid, expired, or belongs to another user")
 
         cand = row["candidate"]
+        target_ep = (cand.get("_target") or {}).get("episode_number")
         size_gb = float(cand["size_gb"])
         free_gb = _free_disk_gb()
         if free_gb < MIN_FREE_DISK_GB or free_gb < size_gb * 2.2:
@@ -811,6 +899,7 @@ class ReqService:
             int(row["external_id"]),
             row["season_number"],
             row["requested_lang"],
+            episode_number=target_ep,
         )
         if dup:
             self.db.subscribe_requester(int(dup["id"]), requester_id)

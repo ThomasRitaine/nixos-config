@@ -7,6 +7,7 @@ S3="$BASE/media-s3"
 DOWNLOADS_BOT="$BASE/qbittorrent-downloads/completed/cinemistou-bot"
 LOG="$BASE/cinemistou-media.log"
 INGEST_EXTRACT_DIR=""
+INGEST_MANIFEST_FILE=""
 
 die() {
   echo "ERROR: $*" >&2
@@ -37,16 +38,22 @@ Commands:
     Run ffprobe on a file or 1 sample file per season under media-s3 or media-uploader.
   swap <series|movies> <name> [--delete-ext mkv|mp4] [--bwlimit 100-2500] [--dry-run]
     Throttled rsync (--inplace --remove-source-files, default 1800 kB/s) from uploader to S3.
-    --delete-ext only deletes S3 originals that have a matching non-empty .mp4 in uploader.
-  remux <series|movies> <name> [--cpus 1-8] [--test]
-    Lossless video copy (hvc1 if HEVC) + AAC 128k stereo + sidecar .srt extraction.
-  transcode <series|movies> <name> [--preset fast|medium|slow] [--crf 18-28] [--cpus 1-8] [--test]
-    HEVC libx265 (default medium, crf 22, 8 CPUs) + AAC 128k stereo + sidecar .srt extraction.
+    --delete-ext only deletes S3 originals that have a matching non-empty .mp4/.mkv in uploader.
+  remux <series|movies> <name> [options]
+    Lossless video copy (hvc1 if HEVC in mp4) + AAC audio + subs/fonts (auto-MKV for ASS+fonts).
+    Options: [--langs auto|iso3-csv] [--container auto|mp4|mkv] [--audio-channels 2|keep]
+             [--tonemap keep] [--cpus 1-8] [--test]
+  transcode <series|movies> <name> [options]
+    HEVC libx265 (default medium, crf 22, 8 CPUs) + AAC audio + subs/fonts (auto-MKV for ASS+fonts).
+    Options: [--langs auto|iso3-csv] [--container auto|mp4|mkv] [--max-height 480-2160]
+             [--tonemap sdr|keep] [--audio-channels 2|keep] [--preset fast|medium|slow]
+             [--crf 18-28] [--cpus 1-8] [--test]
   ingest <movies|series> --src <rel> --dest <rel> --langs <iso3-csv> [options]
     Read-only ingest from qbittorrent-downloads/completed/cinemistou-bot into media-s3.
-    Options: [--max-height 1080] [--tonemap sdr|keep] [--mode auto|remux|transcode]
-             [--audio-channels 2|keep] [--cpus 1-8] [--preset fast|medium|slow]
-             [--crf 18-28] [--bwlimit 100-2500] [--dry-run]
+    Options: [--container auto|mp4|mkv] [--max-height 1080] [--tonemap sdr|keep]
+             [--mode auto|remux|transcode] [--audio-channels 2|keep] [--season N]
+             [--episodes 5,7,11] [--replace-episode-matches] [--cpus 1-8]
+             [--preset fast|medium|slow] [--crf 18-28] [--bwlimit 100-2500] [--dry-run]
 EOF
 }
 
@@ -95,7 +102,7 @@ validate_int_range() {
   if [[ ! "$val" =~ ^[0-9]+$ ]]; then
     die "$name must be an integer ($min-$max), got: $val"
   fi
-  if (( val < min || val > max )); then
+  if (( 10#$val < min || 10#$val > max )); then
     die "$name must be between $min and $max, got: $val"
   fi
 }
@@ -202,14 +209,14 @@ cmd_verify() {
   echo "Size     : $(du -sh "$s3_dir" | cut -f1)"
   echo "Files    : mp4=$s3_mp4 | mkv=$s3_mkv | srt=$s3_srt"
 
-  if (( up_mp4 == 0 )); then
-    die "No .mp4 files found in $up_dir"
+  if (( up_mp4 + up_mkv == 0 )); then
+    die "No .mp4/.mkv files found in $up_dir"
   fi
   if (( up_zero > 0 )); then
     find "$up_dir" -type f -size 0
     die "Found $up_zero zero-byte file(s) in $up_dir"
   fi
-  echo "OK: verification passed ($up_mp4 mp4, 0 zero-byte)"
+  echo "OK: verification passed ($up_mp4 mp4, $up_mkv mkv, 0 zero-byte)"
 }
 
 probe_one() {
@@ -301,19 +308,21 @@ cmd_swap() {
   [[ -d "$src_dir" ]] || die "Source directory not found: $src_dir"
   [[ -d "$dst_dir" ]] || die "Destination directory not found: $dst_dir"
 
-  local mp4_count zero_count
+  local mp4_count mkv_count media_count zero_count
   mp4_count="$(count_ext "$src_dir" mp4)"
+  mkv_count="$(count_ext "$src_dir" mkv)"
+  media_count=$(( mp4_count + mkv_count ))
   zero_count="$(find "$src_dir" -type f -size 0 | wc -l | tr -d '[:space:]')"
-  (( mp4_count >= 1 )) || die "No .mp4 files in $src_dir"
+  (( media_count >= 1 )) || die "No .mp4/.mkv files in $src_dir"
   (( zero_count == 0 )) || die "Found $zero_count zero-byte file(s) in $src_dir; aborting swap"
 
   if [[ -n "$delete_ext" ]]; then
-    local up_mp4 rel rel_base s3_old deleted=0
-    while IFS= read -r -d $'\0' up_mp4; do
-      rel="${up_mp4#"$src_dir"/}"
-      rel_base="${rel%.mp4}"
+    local up_media rel rel_base s3_old deleted=0
+    while IFS= read -r -d $'\0' up_media; do
+      rel="${up_media#"$src_dir"/}"
+      rel_base="${rel%.*}"
       s3_old="$dst_dir/$rel_base.$delete_ext"
-      if [[ -f "$s3_old" ]]; then
+      if [[ "$s3_old" != "$dst_dir/$rel" && ! -f "$src_dir/$rel_base.$delete_ext" && -f "$s3_old" ]]; then
         if (( dry_run == 1 )); then
           echo "[dry-run] Would delete: $s3_old"
         else
@@ -321,7 +330,7 @@ cmd_swap() {
         fi
         deleted=$(( deleted + 1 ))
       fi
-    done < <(find "$src_dir" -type f -name '*.mp4' -size +0c -print0 | sort -z)
+    done < <(find "$src_dir" -type f \( -name '*.mp4' -o -name '*.mkv' \) -size +0c -print0 | sort -z)
     log_msg "swap $category/$name: matched $deleted .$delete_ext file(s) for deletion (dry_run=$dry_run)"
   fi
 
@@ -334,7 +343,7 @@ cmd_swap() {
     rsync_args+=(--dry-run)
   fi
 
-  log_msg "swap start: $category/$name ($mp4_count mp4, bwlimit=${bwlimit}kB/s, dry_run=$dry_run)"
+  log_msg "swap start: $category/$name ($mp4_count mp4, $mkv_count mkv, bwlimit=${bwlimit}kB/s, dry_run=$dry_run)"
   ionice -c 3 rsync "${rsync_args[@]}" -- "$src_dir/" "$dst_dir/"
 
   if (( dry_run == 0 )); then
@@ -352,6 +361,243 @@ is_text_sub() {
   esac
 }
 
+normalize_lang_code() {
+  case "${1,,}" in
+    fre|fr|fra) printf 'fra\n' ;;
+    en|eng) printf 'eng\n' ;;
+    ja|jap|jpn) printf 'jpn\n' ;;
+    ko|kor) printf 'kor\n' ;;
+    es|spa) printf 'spa\n' ;;
+    de|ger|deu) printf 'deu\n' ;;
+    it|ita) printf 'ita\n' ;;
+    *) printf '%s\n' "${1,,}" ;;
+  esac
+}
+
+langs_csv_to_json() {
+  local csv="${1,,}"
+  local raw_arr=() norm_arr=() raw
+  IFS=',' read -r -a raw_arr <<< "$csv"
+  for raw in "${raw_arr[@]}"; do
+    norm_arr+=("$(normalize_lang_code "$raw")")
+  done
+  printf '%s\n' "${norm_arr[@]}" | jq -R . | jq -s .
+}
+
+probe_media_meta() {
+  local media_file="$1"
+  local req_langs_json="$2"
+  local auto_langs="${3:-0}"
+  local probe_json
+  probe_json="$(ffprobe -v error -print_format json -show_format -show_streams -- "$media_file")"
+  printf '%s' "$probe_json" | jq -c \
+    --argjson want "$req_langs_json" \
+    --argjson auto_langs "$auto_langs" '
+      def normlang($raw):
+        (($raw // "") | ascii_downcase | gsub("^[[:space:]]+|[[:space:]]+$"; "")) as $l |
+        if ($l == "fra" or $l == "fre" or $l == "fr" or $l == "french" or $l == "francais") then "fra"
+        elif ($l == "eng" or $l == "en" or $l == "english") then "eng"
+        elif ($l == "jpn" or $l == "jap" or $l == "ja" or $l == "japanese") then "jpn"
+        elif ($l == "kor" or $l == "ko" or $l == "korean") then "kor"
+        elif ($l == "spa" or $l == "es" or $l == "spanish") then "spa"
+        elif ($l == "deu" or $l == "ger" or $l == "de" or $l == "german") then "deu"
+        elif ($l == "ita" or $l == "it" or $l == "italian") then "ita"
+        elif ($l == "" or $l == "und") then "und"
+        else $l[0:3] end;
+      def infertitle($title):
+        (($title // "") | ascii_upcase) as $t |
+        if ($t | test("(^|[^A-Z0-9])(VFF|TRUEFRENCH|VF2|FR2|VFI|VOF|VFB|VFQ|VF|VQ|FRENCH|FRAN[CÇç]AIS|FRA|FRE|FR)([^A-Z0-9]|$)")) then "fra"
+        elif ($t | test("(^|[^A-Z0-9])(ENGLISH|ENG|VO|EN)([^A-Z0-9]|$)")) then "eng"
+        elif ($t | test("(^|[^A-Z0-9])(JAPANESE|JAP|JPN)([^A-Z0-9]|$)")) then "jpn"
+        elif ($t | test("(^|[^A-Z0-9])(KOREAN|KOR)([^A-Z0-9]|$)")) then "kor"
+        elif ($t | test("(^|[^A-Z0-9])(SPANISH|ESP|SPA)([^A-Z0-9]|$)")) then "spa"
+        elif ($t | test("(^|[^A-Z0-9])(GERMAN|GER|DEU)([^A-Z0-9]|$)")) then "deu"
+        elif ($t | test("(^|[^A-Z0-9])(ITALIAN|ITA)([^A-Z0-9]|$)")) then "ita"
+        else "und" end;
+      def is_text_sub($c):
+        (($c // "") | ascii_downcase) as $lc |
+        ($lc == "subrip" or $lc == "srt" or $lc == "mov_text" or $lc == "ass" or $lc == "ssa" or $lc == "webvtt" or $lc == "text");
+      def is_bad_audio($t):
+        (($t // "") | ascii_downcase | test("commentary|audio.?desc|audiodescription|descriptive|director"));
+      def is_font_attachment($s):
+        ($s.codec_type == "attachment") and (
+          ((($s.codec_name // "") | ascii_downcase) as $cn | ($cn == "ttf" or $cn == "otf" or $cn == "woff" or $cn == "woff2")) or
+          ((($s.tags.mimetype // "") | ascii_downcase) | test("font|truetype|opentype")) or
+          ((($s.tags.filename // "") | ascii_downcase) | test("\\.(ttf|otf|ttc)$"))
+        );
+      (.streams // []) as $streams |
+      (.format // {}) as $fmt |
+      ([$streams[] | select(.codec_type == "video" and ((.disposition.attached_pic // 0) != 1))][0]
+        // [$streams[] | select(.codec_type == "video")][0]
+        // null) as $v |
+      ([$streams[] | select(.codec_type == "audio") | {
+        index: .index,
+        title: (.tags.title // ""),
+        lang: (normlang(.tags.language) as $nl | if $nl == "und" then infertitle(.tags.title) else $nl end),
+        bad: is_bad_audio(.tags.title)
+      }]) as $audios |
+      ([$streams[] | select(.codec_type == "subtitle" and is_text_sub(.codec_name)) | {
+        index: .index,
+        codec: ((.codec_name // "") | ascii_downcase),
+        lang: (normlang(.tags.language) as $nl | if $nl == "und" then infertitle(.tags.title) else $nl end),
+        forced: ((.disposition.forced // 0) == 1)
+      }]) as $subs |
+      ([$subs[] | select(.codec == "ass" or .codec == "ssa")]) as $all_ass |
+      ([$streams[] | select(is_font_attachment(.))]) as $font_atts |
+      (($want + ["eng", "fra"]) | unique) as $ass_langs |
+      (if $auto_langs == 1 then
+        [$all_ass[] | .index]
+      else
+        ([$all_ass[] | select((.lang as $l | $ass_langs | index($l) != null) or .lang == "und") | .index]) as $filt_ass |
+        if ($filt_ass | length) > 0 then $filt_ass else [$all_ass[] | .index] end
+      end) as $ass_sub_indices |
+      (if $auto_langs == 1 then
+        [$subs[] | .index]
+      else
+        ($ass_sub_indices + ([$subs[] | select(.codec != "ass" and .codec != "ssa" and ((.lang as $l | $ass_langs | index($l) != null) or .lang == "und")) | .index])) | unique
+      end) as $mkv_sub_indices |
+      {
+        has_video: ($v != null),
+        v_index: ($v.index // 0),
+        v_codec: (($v.codec_name // "") | ascii_downcase),
+        v_width: ($v.width // 0),
+        v_height: ($v.height // 0),
+        v_transfer: (($v.color_transfer // "") | ascii_downcase),
+        v_bitrate: (($v.bit_rate | tonumber?) // ($fmt.bit_rate | tonumber?) // 0),
+        duration: (($fmt.duration | tonumber?) // ($v.duration | tonumber?) // 0),
+        has_any_audio: (($audios | length) > 0),
+        first_audio_lang: ($audios[0].lang // "und"),
+        has_ass_sub: (($all_ass | length) > 0),
+        has_font_attachments: (($font_atts | length) > 0),
+        ass_sub_indices: $ass_sub_indices,
+        mkv_sub_indices: $mkv_sub_indices,
+        selected_audio: (
+          if $auto_langs == 1 then
+            reduce $audios[] as $a ([];
+              if ($a.bad and any($audios[]; .lang == $a.lang and (.bad | not))) then .
+              elif ($a.lang != "und" and any(.[]; .lang == $a.lang)) then .
+              elif any(.[]; .index == $a.index) then .
+              else . + [{index: $a.index, lang: $a.lang}] end
+            )
+          else
+            reduce $want[] as $wl ([];
+              if any(.[]; .lang == $wl) then .
+              else
+                ([ $audios[] | select(.lang == $wl and (.bad | not)) ][0]
+                  // [ $audios[] | select(.lang == $wl) ][0]) as $hit |
+                if $hit != null then . + [{index: $hit.index, lang: $wl}] else . end
+              end
+            )
+          end
+        ),
+        sub_eng: (
+          [ $subs[] | select(.lang == "eng" and (.forced | not)) ][0]
+          // [ $subs[] | select(.lang == "eng") ][0]
+          // null
+        ),
+        sub_fra: (
+          [ $subs[] | select(.lang == "fra" and (.forced | not)) ][0]
+          // [ $subs[] | select(.lang == "fra") ][0]
+          // null
+        )
+      }
+    '
+}
+
+check_duration_drift() {
+  local src_dur="$1"
+  local out_file="$2"
+  local out_dur dur_ok
+  out_dur="$(ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 -- "$out_file" | head -n 1 || echo 0)"
+  dur_ok="$(jq -n --arg s "${src_dur:-0}" --arg o "${out_dur:-0}" '
+    ($s | tonumber? // 0) as $sn |
+    ($o | tonumber? // 0) as $on |
+    if $sn <= 10 then true
+    elif $on <= 0 then false
+    else ((($on - $sn) | if . < 0 then -. else . end) / $sn) <= 0.03 end
+  ')"
+  if [[ "$dur_ok" != "true" ]]; then
+    echo "src=${src_dur}s out=${out_dur}s"
+    return 1
+  fi
+  return 0
+}
+
+build_vf_chain() {
+  local needs_scale="$1" max_width="$2" max_height="$3" tonemap="$4" is_hdr="$5" v_transfer="$6"
+  local vf_parts=()
+  if (( needs_scale == 1 )); then
+    vf_parts+=("scale='min(${max_width},iw)':'min(${max_height},ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2")
+  fi
+  if [[ "$tonemap" == "sdr" && "$is_hdr" -eq 1 ]]; then
+    vf_parts+=("zscale=pin=bt2020:min=bt2020nc:tin=${v_transfer}:rin=tv:p=bt2020:m=bt2020nc:t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=p=bt709:t=bt709:m=bt709:r=tv,format=yuv420p")
+  elif [[ "$tonemap" == "keep" && "$is_hdr" -eq 1 ]]; then
+    vf_parts+=("format=yuv420p10le")
+  else
+    vf_parts+=("format=yuv420p")
+  fi
+  local IFS=,
+  printf '%s\n' "${vf_parts[*]}"
+}
+
+file_matches_episode() {
+  local fname="$1"
+  local target_ep="$2"
+  local target_season="${3:-}"
+  local stem="${fname%.*}"
+  local s_pat="S[0-9]{1,2}"
+  if [[ -n "$target_season" ]]; then
+    s_pat="S0*${target_season}"
+  fi
+  if printf '%s\n' "$stem" | grep -Eiq "(^|[^A-Za-z0-9])${s_pat}([._ -]?E[0-9]{1,3})*[._ -]?E0*${target_ep}([^0-9]|$)"; then
+    return 0
+  fi
+  local range_hit start_ep end_ep
+  # Require explicit E prefix on range end, OR bare 1-2 digit number not followed by tag chars/dots.
+  range_hit="$(printf '%s\n' "$stem" | grep -Eio "(^|[^A-Za-z0-9])${s_pat}[._ -]?E[0-9]{1,3}[[:space:]]*(-|–)[[:space:]]*(E[0-9]{1,3}([^0-9]|$)|[0-9]{1,2}(\.[^0-9]|\.[0-9]{3,4}p([^A-Za-z0-9]|$)|[^A-Za-z0-9.]|$))" | head -n 1 || true)"
+  if [[ -n "$range_hit" ]]; then
+    start_ep="$(printf '%s\n' "$range_hit" | sed -E 's/.*[Ee]([0-9]{1,3})[[:space:]]*(-|–)[[:space:]]*[Ee]?([0-9]{1,3}).*/\1/')"
+    end_ep="$(printf '%s\n' "$range_hit" | sed -E 's/.*[Ee]([0-9]{1,3})[[:space:]]*(-|–)[[:space:]]*[Ee]?([0-9]{1,3}).*/\3/')"
+    if [[ "$start_ep" =~ ^[0-9]+$ && "$end_ep" =~ ^[0-9]+$ ]]; then
+      if (( 10#$end_ep >= 10#$start_ep && (10#$end_ep - 10#$start_ep) <= 10 && 10#$start_ep <= 10#$target_ep && 10#$target_ep <= 10#$end_ep )); then
+        return 0
+      fi
+    fi
+  fi
+  return 1
+}
+
+extract_se_pair() {
+  local fname="$1"
+  local stem="${fname%.*}"
+  # Refuse multi-episode filenames (e.g. S02E05-E06, S02E05E06, S02E04–06) so adjacent episodes are never deleted.
+  if printf '%s\n' "$stem" | grep -Eiq '(^|[^A-Za-z0-9])S[0-9]{1,2}[._ -]?E[0-9]{1,3}[._ -]?E[0-9]{1,3}([^0-9]|$)'; then
+    return 1
+  fi
+  if printf '%s\n' "$stem" | grep -Eiq '(^|[^A-Za-z0-9])S[0-9]{1,2}[._ -]?E[0-9]{1,3}[[:space:]]*(-|–)[[:space:]]*(E[0-9]{1,3}([^0-9]|$)|[0-9]{1,2}(\.[^0-9]|\.[0-9]{3,4}p([^A-Za-z0-9]|$)|[^A-Za-z0-9.]|$))'; then
+    return 1
+  fi
+  local hit s_num e_num
+  hit="$(printf '%s\n' "$stem" | grep -Eio '(^|[^A-Za-z0-9])S[0-9]{1,2}[._ -]?E[0-9]{1,3}([^0-9]|$)' | head -n 1 || true)"
+  if [[ -z "$hit" ]]; then
+    return 1
+  fi
+  s_num="$(printf '%s\n' "$hit" | sed -E 's/.*[Ss]([0-9]{1,2})[._ -]?[Ee]([0-9]{1,3}).*/\1/')"
+  e_num="$(printf '%s\n' "$hit" | sed -E 's/.*[Ss]([0-9]{1,2})[._ -]?[Ee]([0-9]{1,3}).*/\2/')"
+  printf '%d:%d\n' "$((10#$s_num))" "$((10#$e_num))"
+}
+
+choose_container() {
+  local container_opt="$1" has_ass="$2" has_fonts="$3"
+  if [[ "$container_opt" == "mkv" ]]; then
+    printf 'mkv\n'
+  elif [[ "$container_opt" == "auto" && "$has_ass" == "true" && "$has_fonts" == "true" ]]; then
+    printf 'mkv\n'
+  else
+    printf 'mp4\n'
+  fi
+}
+
 cmd_encode() {
   local mode="$1"
   shift
@@ -363,6 +609,12 @@ cmd_encode() {
   require_s3_mounted
 
   local preset="medium" crf=22 cpus=8 test_only=0
+  local langs_opt="auto" container_opt="auto" max_height=0 audio_channels="2"
+  local tonemap="keep"
+  if [[ "$mode" == "transcode" ]]; then
+    tonemap="sdr"
+  fi
+
   while (( $# > 0 )); do
     case "$1" in
       --cpus)
@@ -372,6 +624,43 @@ cmd_encode() {
         ;;
       --test)
         test_only=1
+        ;;
+      --langs)
+        shift
+        langs_opt="${1:-}"
+        ;;
+      --container)
+        shift
+        container_opt="${1:-}"
+        case "$container_opt" in
+          auto|mp4|mkv) ;;
+          *) die "--container must be 'auto', 'mp4', or 'mkv', got: $container_opt" ;;
+        esac
+        ;;
+      --audio-channels)
+        shift
+        audio_channels="${1:-}"
+        case "$audio_channels" in
+          2|keep) ;;
+          *) die "--audio-channels must be '2' or 'keep', got: $audio_channels" ;;
+        esac
+        ;;
+      --max-height)
+        [[ "$mode" == "transcode" ]] || die "--max-height is only valid for transcode"
+        shift
+        max_height="${1:-}"
+        validate_int_range "--max-height" "$max_height" 480 2160
+        ;;
+      --tonemap)
+        shift
+        tonemap="${1:-}"
+        case "$tonemap" in
+          sdr|keep) ;;
+          *) die "--tonemap must be 'sdr' or 'keep', got: $tonemap" ;;
+        esac
+        if [[ "$mode" == "remux" && "$tonemap" == "sdr" ]]; then
+          die "--tonemap sdr is only valid for transcode"
+        fi
         ;;
       --preset)
         [[ "$mode" == "transcode" ]] || die "--preset is only valid for transcode"
@@ -393,6 +682,27 @@ cmd_encode() {
     shift
   done
 
+  langs_opt="${langs_opt,,}"
+  local auto_langs=0 req_langs_json="[]" default_und_lang="eng"
+  if [[ "$langs_opt" == "auto" ]]; then
+    auto_langs=1
+  else
+    if [[ ! "$langs_opt" =~ ^[a-z]{2,3}(,[a-z]{2,3})*$ ]]; then
+      die "--langs must be 'auto' or comma-separated ISO-639 codes (e.g. 'eng,fra'), got: ${langs_opt:-<empty>}"
+    fi
+    req_langs_json="$(langs_csv_to_json "$langs_opt")"
+    default_und_lang="$(printf '%s' "$req_langs_json" | jq -r '.[0] // "eng"')"
+  fi
+
+  local max_width=0
+  if (( max_height > 0 )); then
+    if (( max_height == 1080 )); then
+      max_width=1920
+    else
+      max_width=$(( (max_height * 16) / 9 ))
+    fi
+  fi
+
   local src_root target
   src_root="$S3/$category"
   target="$(resolve_under "$src_root" "$name")"
@@ -406,7 +716,9 @@ cmd_encode() {
   fi
   (( ${#files[@]} > 0 )) || die "No .mkv/.mp4 files found under $target"
 
-  local processed=0 f rel rel_dir out_dir s3_dir base final_mp4 tmp_mp4
+  local processed=0 f rel rel_dir out_dir s3_dir base meta_json
+  local v_index v_codec v_width v_height v_transfer src_dur is_hdr needs_scale
+  local has_ass_sub has_font_attachments out_ext final_out tmp_out
   for f in "${files[@]}"; do
     rel="${f#"$src_root"/}"
     rel_dir="$(dirname "$rel")"
@@ -415,125 +727,161 @@ cmd_encode() {
     base="$(basename "$f")"
     base="${base%.mkv}"
     base="${base%.mp4}"
-    final_mp4="$out_dir/$base.mp4"
-    tmp_mp4="$out_dir/.$base.tmp.mp4"
 
     mkdir -p -- "$out_dir"
-    if [[ -s "$final_mp4" ]]; then
+    if [[ "$container_opt" == "mp4" && -s "$out_dir/$base.mp4" ]]; then
+      echo "Skipping (exists): $base.mp4"
+      continue
+    elif [[ "$container_opt" == "mkv" && -s "$out_dir/$base.mkv" ]]; then
+      echo "Skipping (exists): $base.mkv"
+      continue
+    elif [[ "$container_opt" == "auto" && ( -s "$out_dir/$base.mp4" || -s "$out_dir/$base.mkv" ) ]]; then
       echo "Skipping (exists): $base"
       continue
     fi
 
-    local v_codec="" a_eng="" a_fre="" a_any=0 s_eng="" s_eng_codec="" s_fre="" s_fre_codec=""
-    local line kv idx ctype cname clang
-    local kvs=()
-    while IFS= read -r line; do
-      idx="" ctype="" cname="" clang=""
-      IFS='|' read -r -a kvs <<< "$line"
-      for kv in "${kvs[@]}"; do
-        case "$kv" in
-          index=*) idx="${kv#index=}" ;;
-          codec_name=*) cname="${kv#codec_name=}" ;;
-          codec_type=*) ctype="${kv#codec_type=}" ;;
-          tag:language=*) clang="${kv#tag:language=}" ;;
-        esac
-      done
-      cname="${cname,,}"
-      clang="${clang,,}"
-      [[ -n "$idx" ]] || continue
-      case "$ctype" in
-        video)
-          if [[ -z "$v_codec" ]]; then
-            v_codec="$cname"
-          fi
-          ;;
-        audio)
-          a_any=1
-          if [[ -z "$a_eng" && ( "$clang" == "eng" || "$clang" == "en" ) ]]; then
-            a_eng="0:$idx"
-          elif [[ -z "$a_fre" && ( "$clang" == "fra" || "$clang" == "fre" || "$clang" == "fr" ) ]]; then
-            a_fre="0:$idx"
-          fi
-          ;;
-        subtitle)
-          if is_text_sub "$cname"; then
-            if [[ -z "$s_eng" && ( "$clang" == "eng" || "$clang" == "en" ) ]]; then
-              s_eng="0:$idx"
-              s_eng_codec="$cname"
-            elif [[ -z "$s_fre" && ( "$clang" == "fra" || "$clang" == "fre" || "$clang" == "fr" ) ]]; then
-              s_fre="0:$idx"
-              s_fre_codec="$cname"
-            fi
-          fi
-          ;;
-      esac
-    done < <(ffprobe -v error -show_entries stream=index,codec_name,codec_type:stream_tags=language -of compact=p=0:nk=0 -- "$f")
-
-    if [[ -z "$v_codec" ]]; then
+    meta_json="$(probe_media_meta "$f" "$req_langs_json" "$auto_langs")"
+    if [[ "$(printf '%s' "$meta_json" | jq -r '.has_video')" != "true" ]]; then
       die "ffprobe found no video stream in $f"
     fi
 
-    local args=(-nostdin -y -hide_banner -loglevel warning -threads "$cpus" -i "$f" -map 0:v:0)
-    local mapped_audio=0
-    if [[ -n "$a_eng" ]]; then
-      args+=(-map "$a_eng")
-      mapped_audio=$(( mapped_audio + 1 ))
+    v_index="$(printf '%s' "$meta_json" | jq -r '.v_index // 0')"
+    v_codec="$(printf '%s' "$meta_json" | jq -r '.v_codec')"
+    v_width="$(printf '%s' "$meta_json" | jq -r '.v_width')"
+    v_height="$(printf '%s' "$meta_json" | jq -r '.v_height')"
+    v_transfer="$(printf '%s' "$meta_json" | jq -r '.v_transfer')"
+    src_dur="$(printf '%s' "$meta_json" | jq -r '.duration')"
+    has_ass_sub="$(printf '%s' "$meta_json" | jq -r '.has_ass_sub')"
+    has_font_attachments="$(printf '%s' "$meta_json" | jq -r '.has_font_attachments')"
+
+    out_ext="$(choose_container "$container_opt" "$has_ass_sub" "$has_font_attachments")"
+    final_out="$out_dir/$base.$out_ext"
+    tmp_out="$out_dir/.$base.tmp.$out_ext"
+
+    is_hdr=0
+    if [[ "$v_transfer" == "smpte2084" || "$v_transfer" == "arib-std-b67" ]]; then
+      is_hdr=1
     fi
-    if [[ -n "$a_fre" ]]; then
-      args+=(-map "$a_fre")
-      mapped_audio=$(( mapped_audio + 1 ))
+    needs_scale=0
+    if (( max_height > 0 && (v_height > max_height || v_width > max_width) )); then
+      needs_scale=1
     fi
-    if (( mapped_audio == 0 && a_any == 1 )); then
-      args+=(-map 0:a:0?)
+
+    local args=(-nostdin -y -hide_banner -loglevel warning -threads "$cpus" -i "$f" -map "0:$v_index")
+    local sel_audio_count mapped_audio=0 i=0 a_idx a_lang has_any_audio
+    sel_audio_count="$(printf '%s' "$meta_json" | jq -r '.selected_audio | length')"
+    has_any_audio="$(printf '%s' "$meta_json" | jq -r '.has_any_audio')"
+
+    if (( sel_audio_count > 0 )); then
+      for (( i = 0; i < sel_audio_count; i++ )); do
+        a_idx="$(printf '%s' "$meta_json" | jq -r ".selected_audio[$i].index")"
+        a_lang="$(printf '%s' "$meta_json" | jq -r ".selected_audio[$i].lang")"
+        args+=(-map "0:$a_idx")
+        if [[ -n "$a_lang" && "$a_lang" != "und" ]]; then
+          args+=("-metadata:s:a:$mapped_audio" "language=$a_lang")
+        fi
+        mapped_audio=$(( mapped_audio + 1 ))
+      done
+    elif [[ "$has_any_audio" == "true" ]]; then
+      local first_audio_lang
+      first_audio_lang="$(printf '%s' "$meta_json" | jq -r '.first_audio_lang // "und"')"
+      if [[ "$auto_langs" -eq 0 && ( -z "$first_audio_lang" || "$first_audio_lang" == "und" ) ]]; then
+        args+=(-map 0:a:0? "-metadata:s:a:0" "language=$default_und_lang")
+      else
+        args+=(-map 0:a:0?)
+      fi
       mapped_audio=1
     fi
 
     if [[ "$mode" == "remux" ]]; then
       args+=(-c:v copy)
-      if [[ "$v_codec" == "hevc" ]]; then
+      if [[ "$out_ext" == "mp4" && "$v_codec" == "hevc" ]]; then
         args+=(-tag:v hvc1)
       fi
     else
-      args+=(-c:v libx265 -crf "$crf" -preset "$preset" -x265-params "pools=$cpus" -tag:v hvc1)
+      local vf_chain
+      vf_chain="$(build_vf_chain "$needs_scale" "$max_width" "$max_height" "$tonemap" "$is_hdr" "$v_transfer")"
+      args+=(-vf "$vf_chain" -c:v libx265 -crf "$crf" -preset "$preset" -x265-params "pools=$cpus")
+      if [[ "$out_ext" == "mp4" ]]; then
+        args+=(-tag:v hvc1)
+      fi
     fi
 
     if (( mapped_audio >= 1 )); then
-      args+=(-c:a aac -b:a 128k -ac 2 -disposition:a:0 default)
-      if (( mapped_audio >= 2 )); then
-        args+=(-disposition:a:1 0)
+      if [[ "$audio_channels" == "2" ]]; then
+        args+=(-c:a aac -b:a 128k -ac 2)
+      else
+        args+=(-c:a aac -b:a 192k)
       fi
+      args+=(-disposition:a:0 default)
+      for (( i = 1; i < mapped_audio; i++ )); do
+        args+=("-disposition:a:$i" 0)
+      done
     fi
-
-    args+=(-movflags +faststart -f mp4 "$tmp_mp4")
 
     local tmp_en_srt="" final_en_srt="" tmp_fr_srt="" final_fr_srt=""
-    if [[ -n "$s_eng" && ! -f "$s3_dir/$base.en.srt" && ! -f "$s3_dir/$base.eng.srt" && ! -s "$out_dir/$base.en.srt" ]]; then
-      tmp_en_srt="$out_dir/.$base.en.tmp.srt"
-      final_en_srt="$out_dir/$base.en.srt"
-      if [[ "$s_eng_codec" == "subrip" || "$s_eng_codec" == "srt" ]]; then
-        args+=(-map "$s_eng" -c:s copy "$tmp_en_srt")
-      else
-        args+=(-map "$s_eng" -c:s srt "$tmp_en_srt")
+    local s_eng_idx="" s_eng_codec="" s_fre_idx="" s_fre_codec=""
+    if [[ "$out_ext" == "mkv" ]]; then
+      local mkv_sub_count mkv_sub_idx
+      mkv_sub_count="$(printf '%s' "$meta_json" | jq -r '.mkv_sub_indices | length')"
+      for (( i = 0; i < mkv_sub_count; i++ )); do
+        mkv_sub_idx="$(printf '%s' "$meta_json" | jq -r ".mkv_sub_indices[$i]")"
+        args+=(-map "0:$mkv_sub_idx")
+      done
+      if (( mkv_sub_count > 0 )); then
+        args+=(-c:s copy)
       fi
-    fi
-    if [[ -n "$s_fre" && ! -f "$s3_dir/$base.fr.srt" && ! -f "$s3_dir/$base.fre.srt" && ! -f "$s3_dir/$base.fra.srt" && ! -s "$out_dir/$base.fr.srt" ]]; then
-      tmp_fr_srt="$out_dir/.$base.fr.tmp.srt"
-      final_fr_srt="$out_dir/$base.fr.srt"
-      if [[ "$s_fre_codec" == "subrip" || "$s_fre_codec" == "srt" ]]; then
-        args+=(-map "$s_fre" -c:s copy "$tmp_fr_srt")
-      else
-        args+=(-map "$s_fre" -c:s srt "$tmp_fr_srt")
+      if [[ "$has_font_attachments" == "true" ]]; then
+        args+=(-map 0:t? -c:t copy)
+      fi
+      args+=(-f matroska "$tmp_out")
+    else
+      args+=(-movflags +faststart -f mp4 "$tmp_out")
+      s_eng_idx="$(printf '%s' "$meta_json" | jq -r '.sub_eng.index // empty')"
+      s_eng_codec="$(printf '%s' "$meta_json" | jq -r '.sub_eng.codec // empty')"
+      s_fre_idx="$(printf '%s' "$meta_json" | jq -r '.sub_fra.index // empty')"
+      s_fre_codec="$(printf '%s' "$meta_json" | jq -r '.sub_fra.codec // empty')"
+
+      if [[ -n "$s_eng_idx" && ! -f "$s3_dir/$base.en.srt" && ! -f "$s3_dir/$base.eng.srt" && ! -s "$out_dir/$base.en.srt" ]]; then
+        tmp_en_srt="$out_dir/.$base.en.tmp.srt"
+        final_en_srt="$out_dir/$base.en.srt"
+        if [[ "$s_eng_codec" == "subrip" || "$s_eng_codec" == "srt" ]]; then
+          args+=(-map "0:$s_eng_idx" -c:s copy "$tmp_en_srt")
+        else
+          args+=(-map "0:$s_eng_idx" -c:s srt "$tmp_en_srt")
+        fi
+      fi
+      if [[ -n "$s_fre_idx" && ! -f "$s3_dir/$base.fr.srt" && ! -f "$s3_dir/$base.fre.srt" && ! -f "$s3_dir/$base.fra.srt" && ! -s "$out_dir/$base.fr.srt" ]]; then
+        tmp_fr_srt="$out_dir/.$base.fr.tmp.srt"
+        final_fr_srt="$out_dir/$base.fr.srt"
+        if [[ "$s_fre_codec" == "subrip" || "$s_fre_codec" == "srt" ]]; then
+          args+=(-map "0:$s_fre_idx" -c:s copy "$tmp_fr_srt")
+        else
+          args+=(-map "0:$s_fre_idx" -c:s srt "$tmp_fr_srt")
+        fi
       fi
     fi
 
-    log_msg "$mode start: $base (v=$v_codec, cpus=$cpus, a_eng=${a_eng:-none}, a_fre=${a_fre:-none}, s_en=${s_eng:-none}, s_fr=${s_fre:-none})"
+    log_msg "$mode start: $base (out=$out_ext, v=$v_codec ${v_width}x${v_height} hdr=$is_hdr, cpus=$cpus, langs=$langs_opt, audio_mapped=$mapped_audio, ass=$has_ass_sub, fonts=$has_font_attachments)"
     if ! nice -n 15 ionice -c 3 ffmpeg "${args[@]}" 2>>"$LOG"; then
-      rm -f -- "$tmp_mp4" ${tmp_en_srt:+"$tmp_en_srt"} ${tmp_fr_srt:+"$tmp_fr_srt"}
+      rm -f -- "$tmp_out" ${tmp_en_srt:+"$tmp_en_srt"} ${tmp_fr_srt:+"$tmp_fr_srt"}
       log_msg "$mode FAILED: $base"
       exit 1
     fi
 
-    mv -f -- "$tmp_mp4" "$final_mp4"
+    if [[ ! -s "$tmp_out" ]]; then
+      rm -f -- "$tmp_out" ${tmp_en_srt:+"$tmp_en_srt"} ${tmp_fr_srt:+"$tmp_fr_srt"}
+      die "Output .$out_ext is empty: $base"
+    fi
+
+    local drift_info
+    if ! drift_info="$(check_duration_drift "$src_dur" "$tmp_out")"; then
+      rm -f -- "$tmp_out" ${tmp_en_srt:+"$tmp_en_srt"} ${tmp_fr_srt:+"$tmp_fr_srt"}
+      log_msg "$mode FAILED (duration drift): $base ($drift_info)"
+      die "Duration check failed for $base ($drift_info, >3% drift)"
+    fi
+
+    mv -f -- "$tmp_out" "$final_out"
     if [[ -n "$tmp_en_srt" && -s "$tmp_en_srt" ]]; then
       mv -f -- "$tmp_en_srt" "$final_en_srt"
     elif [[ -n "$tmp_en_srt" ]]; then
@@ -545,7 +893,7 @@ cmd_encode() {
       rm -f -- "$tmp_fr_srt"
     fi
 
-    log_msg "$mode done: $base ($(du -h "$f" | cut -f1) -> $(du -h "$final_mp4" | cut -f1))"
+    log_msg "$mode done: $base ($(du -h "$f" | cut -f1) -> $(du -h "$final_out" | cut -f1))"
     processed=$(( processed + 1 ))
     if (( test_only == 1 )); then
       echo "Test mode: stopping after 1 episode."
@@ -561,6 +909,7 @@ cmd_ingest() {
   validate_category "$category"
 
   local src_rel="" dest_rel="" langs_csv="" max_height=1080 tonemap="sdr" mode="auto"
+  local container_opt="auto" target_season="" episodes_csv="" replace_episode_matches=0
   local audio_channels="2" cpus=8 preset="medium" crf=22 bwlimit=1800 dry_run=0
 
   while (( $# > 0 )); do
@@ -576,6 +925,26 @@ cmd_ingest() {
       --langs)
         shift
         langs_csv="${1:-}"
+        ;;
+      --container)
+        shift
+        container_opt="${1:-}"
+        case "$container_opt" in
+          auto|mp4|mkv) ;;
+          *) die "--container must be 'auto', 'mp4', or 'mkv', got: $container_opt" ;;
+        esac
+        ;;
+      --season)
+        shift
+        target_season="${1:-}"
+        validate_int_range "--season" "$target_season" 1 99
+        ;;
+      --episodes)
+        shift
+        episodes_csv="${1:-}"
+        ;;
+      --replace-episode-matches)
+        replace_episode_matches=1
         ;;
       --max-height)
         shift
@@ -643,6 +1012,21 @@ cmd_ingest() {
   if [[ ! "$langs_csv" =~ ^[a-z]{2,3}(,[a-z]{2,3})*$ ]]; then
     die "--langs must be comma-separated ISO-639 codes (e.g. 'eng,fra'), got: ${langs_csv:-<empty>}"
   fi
+  if [[ -n "$target_season" ]]; then
+    [[ "$category" == "series" ]] || die "--season is only valid for series"
+    target_season="$((10#$target_season))"
+  fi
+  local req_episodes=()
+  if [[ -n "$episodes_csv" ]]; then
+    [[ "$category" == "series" ]] || die "--episodes is only valid for series"
+    if [[ ! "$episodes_csv" =~ ^[1-9][0-9]*(,[1-9][0-9]*)*$ ]]; then
+      die "--episodes must be comma-separated positive integers (e.g. '5,7,11'), got: $episodes_csv"
+    fi
+    IFS=',' read -r -a req_episodes <<< "$episodes_csv"
+  fi
+  if (( replace_episode_matches == 1 )); then
+    [[ "$category" == "series" ]] || die "--replace-episode-matches is only valid for series"
+  fi
   if (( dry_run == 0 )); then
     require_s3_mounted
   fi
@@ -653,32 +1037,20 @@ cmd_ingest() {
   dest_s3="$(resolve_under "$S3/$category" "$dest_rel")"
   [[ -e "$src_path" ]] || die "Source path not found under $DOWNLOADS_BOT: $src_rel"
 
-  # Normalize requested languages list.
-  local req_langs=() raw_lang norm_lang
-  local raw_langs_arr=()
-  IFS=',' read -r -a raw_langs_arr <<< "$langs_csv"
-  for raw_lang in "${raw_langs_arr[@]}"; do
-    case "$raw_lang" in
-      fre|fr|fra) norm_lang="fra" ;;
-      en|eng) norm_lang="eng" ;;
-      ja|jap|jpn) norm_lang="jpn" ;;
-      ko|kor) norm_lang="kor" ;;
-      es|spa) norm_lang="spa" ;;
-      de|ger|deu) norm_lang="deu" ;;
-      it|ita) norm_lang="ita" ;;
-      *) norm_lang="$raw_lang" ;;
-    esac
-    req_langs+=("$norm_lang")
-  done
-  local req_langs_json
-  req_langs_json="$(printf '%s\n' "${req_langs[@]}" | jq -R . | jq -s .)"
+  local req_langs_json default_und_lang
+  req_langs_json="$(langs_csv_to_json "$langs_csv")"
+  default_und_lang="$(printf '%s' "$req_langs_json" | jq -r '.[0] // "eng"')"
 
   # Read-only discovery: NEVER modify, move, or delete files under $DOWNLOADS_BOT.
   local scan_root="$src_path"
   INGEST_EXTRACT_DIR=""
+  INGEST_MANIFEST_FILE=""
   cleanup_ingest() {
     if [[ -n "${INGEST_EXTRACT_DIR:-}" && -d "${INGEST_EXTRACT_DIR}" ]]; then
       rm -rf -- "$INGEST_EXTRACT_DIR"
+    fi
+    if [[ -n "${INGEST_MANIFEST_FILE:-}" && -f "${INGEST_MANIFEST_FILE}" ]]; then
+      rm -f -- "$INGEST_MANIFEST_FILE"
     fi
   }
   trap cleanup_ingest EXIT
@@ -732,15 +1104,46 @@ cmd_ingest() {
 
   (( ${#files[@]} > 0 )) || die "No viable video files (>=15 MB) found under $src_path"
 
+  if (( ${#req_episodes[@]} > 0 )); then
+    local filtered=() ep matched_any f_cand f_base
+    for ep in "${req_episodes[@]}"; do
+      matched_any=0
+      for f_cand in "${files[@]}"; do
+        f_base="$(basename -- "$f_cand")"
+        if file_matches_episode "$f_base" "$ep" "$target_season"; then
+          matched_any=1
+          local already=0 existing_f
+          for existing_f in "${filtered[@]}"; do
+            if [[ "$existing_f" == "$f_cand" ]]; then
+              already=1
+              break
+            fi
+          done
+          if (( already == 0 )); then
+            filtered+=("$f_cand")
+          fi
+        fi
+      done
+      if (( matched_any == 0 )); then
+        die "Requested episode E$ep not found in discovered video files under $src_path"
+      fi
+    done
+    files=("${filtered[@]}")
+  fi
+
   local multi_file=0
   if (( ${#files[@]} > 1 )); then
     multi_file=1
   fi
 
-  local f rel rel_dir out_dir base final_mp4 tmp_mp4
-  local probe_json meta_json
+  local f rel rel_dir out_dir base out_ext final_out tmp_out
+  local meta_json
   local v_codec v_width v_height v_transfer v_bitrate src_dur
+  local has_ass_sub has_font_attachments
   local is_hdr needs_scale needs_codec high_bitrate chosen_mode
+  local dry_run_outputs=()
+  local staged_relpaths=()
+  local rsync_relpaths=()
   local max_width=1920
   if (( max_height != 1080 )); then
     max_width=$(( (max_height * 16) / 9 ))
@@ -752,7 +1155,7 @@ cmd_ingest() {
       out_dir="$stage_dir"
     elif (( multi_file == 1 )); then
       rel="${f#"$scan_root"/}"
-      rel_dir="$(dirname "$rel")"
+      rel_dir="$(dirname -- "$rel")"
       if [[ "$rel_dir" == "." ]]; then
         out_dir="$stage_dir"
       else
@@ -762,101 +1165,33 @@ cmd_ingest() {
       out_dir="$stage_dir"
     fi
 
-    base="$(basename "$f")"
+    base="$(basename -- "$f")"
     base="${base%.*}"
-    final_mp4="$out_dir/$base.mp4"
-    tmp_mp4="$out_dir/.$base.tmp.mp4"
 
     if (( dry_run == 0 )); then
       mkdir -p -- "$out_dir"
     fi
 
-    probe_json="$(ffprobe -v error -print_format json -show_format -show_streams -- "$f")"
-    meta_json="$(printf '%s' "$probe_json" | jq -c --argjson want "$req_langs_json" '
-      def normlang($raw):
-        (($raw // "") | ascii_downcase | gsub("^[[:space:]]+|[[:space:]]+$"; "")) as $l |
-        if ($l == "fra" or $l == "fre" or $l == "fr" or $l == "french" or $l == "francais") then "fra"
-        elif ($l == "eng" or $l == "en" or $l == "english") then "eng"
-        elif ($l == "jpn" or $l == "jap" or $l == "ja" or $l == "japanese") then "jpn"
-        elif ($l == "kor" or $l == "ko" or $l == "korean") then "kor"
-        elif ($l == "spa" or $l == "es" or $l == "spanish") then "spa"
-        elif ($l == "deu" or $l == "ger" or $l == "de" or $l == "german") then "deu"
-        elif ($l == "ita" or $l == "it" or $l == "italian") then "ita"
-        elif ($l == "" or $l == "und") then "und"
-        else $l[0:3] end;
-      def infertitle($title):
-        (($title // "") | ascii_upcase) as $t |
-        if ($t | test("(^|[^A-Z0-9])(VFF|TRUEFRENCH|VF2|FR2|VFI|VOF|VFB|VFQ|VF|VQ|FRENCH|FRAN[CÇç]AIS|FRA|FRE|FR)([^A-Z0-9]|$)")) then "fra"
-        elif ($t | test("(^|[^A-Z0-9])(ENGLISH|ENG|VO|EN)([^A-Z0-9]|$)")) then "eng"
-        elif ($t | test("(^|[^A-Z0-9])(JAPANESE|JAP|JPN)([^A-Z0-9]|$)")) then "jpn"
-        elif ($t | test("(^|[^A-Z0-9])(KOREAN|KOR)([^A-Z0-9]|$)")) then "kor"
-        elif ($t | test("(^|[^A-Z0-9])(SPANISH|ESP|SPA)([^A-Z0-9]|$)")) then "spa"
-        elif ($t | test("(^|[^A-Z0-9])(GERMAN|GER|DEU)([^A-Z0-9]|$)")) then "deu"
-        elif ($t | test("(^|[^A-Z0-9])(ITALIAN|ITA)([^A-Z0-9]|$)")) then "ita"
-        else "und" end;
-      def is_text_sub($c):
-        (($c // "") | ascii_downcase) as $lc |
-        ($lc == "subrip" or $lc == "srt" or $lc == "mov_text" or $lc == "ass" or $lc == "ssa" or $lc == "webvtt" or $lc == "text");
-      def is_bad_audio($t):
-        (($t // "") | ascii_downcase | test("commentary|audio.?desc|audiodescription|descriptive|director"));
-      (.streams // []) as $streams |
-      (.format // {}) as $fmt |
-      ([$streams[] | select(.codec_type == "video")][0] // null) as $v |
-      ([$streams[] | select(.codec_type == "audio") | {
-        index: .index,
-        title: (.tags.title // ""),
-        lang: (normlang(.tags.language) as $nl | if $nl == "und" then infertitle(.tags.title) else $nl end),
-        bad: is_bad_audio(.tags.title)
-      }]) as $audios |
-      ([$streams[] | select(.codec_type == "subtitle" and is_text_sub(.codec_name)) | {
-        index: .index,
-        codec: ((.codec_name // "") | ascii_downcase),
-        lang: (normlang(.tags.language) as $nl | if $nl == "und" then infertitle(.tags.title) else $nl end),
-        forced: ((.disposition.forced // 0) == 1)
-      }]) as $subs |
-      {
-        has_video: ($v != null),
-        v_codec: (($v.codec_name // "") | ascii_downcase),
-        v_width: ($v.width // 0),
-        v_height: ($v.height // 0),
-        v_transfer: (($v.color_transfer // "") | ascii_downcase),
-        v_bitrate: (($v.bit_rate // $fmt.bit_rate // "0") | tonumber? // 0),
-        duration: (($fmt.duration // $v.duration // "0") | tonumber? // 0),
-        has_any_audio: (($audios | length) > 0),
-        first_audio_lang: ($audios[0].lang // "und"),
-        selected_audio: (
-          reduce $want[] as $wl ([];
-            if any(.[]; .lang == $wl) then .
-            else
-              ([ $audios[] | select(.lang == $wl and (.bad | not)) ][0]
-                // [ $audios[] | select(.lang == $wl) ][0]) as $hit |
-              if $hit != null then . + [{index: $hit.index, lang: $wl}] else . end
-            end
-          )
-        ),
-        sub_eng: (
-          [ $subs[] | select(.lang == "eng" and (.forced | not)) ][0]
-          // [ $subs[] | select(.lang == "eng") ][0]
-          // null
-        ),
-        sub_fra: (
-          [ $subs[] | select(.lang == "fra" and (.forced | not)) ][0]
-          // [ $subs[] | select(.lang == "fra") ][0]
-          // null
-        )
-      }
-    ')"
+    meta_json="$(probe_media_meta "$f" "$req_langs_json" 0)"
 
     if [[ "$(printf '%s' "$meta_json" | jq -r '.has_video')" != "true" ]]; then
       die "ffprobe found no video stream in $f"
     fi
 
+    local v_index
+    v_index="$(printf '%s' "$meta_json" | jq -r '.v_index // 0')"
     v_codec="$(printf '%s' "$meta_json" | jq -r '.v_codec')"
     v_width="$(printf '%s' "$meta_json" | jq -r '.v_width')"
     v_height="$(printf '%s' "$meta_json" | jq -r '.v_height')"
     v_transfer="$(printf '%s' "$meta_json" | jq -r '.v_transfer')"
     v_bitrate="$(printf '%s' "$meta_json" | jq -r '.v_bitrate | floor')"
     src_dur="$(printf '%s' "$meta_json" | jq -r '.duration')"
+    has_ass_sub="$(printf '%s' "$meta_json" | jq -r '.has_ass_sub')"
+    has_font_attachments="$(printf '%s' "$meta_json" | jq -r '.has_font_attachments')"
+
+    out_ext="$(choose_container "$container_opt" "$has_ass_sub" "$has_font_attachments")"
+    final_out="$out_dir/$base.$out_ext"
+    tmp_out="$out_dir/.$base.tmp.$out_ext"
 
     is_hdr=0
     if [[ "$v_transfer" == "smpte2084" || "$v_transfer" == "arib-std-b67" ]]; then
@@ -885,7 +1220,7 @@ cmd_ingest() {
       chosen_mode="$mode"
     fi
 
-    local args=(-nostdin -y -hide_banner -loglevel warning -threads "$cpus" -i "$f" -map 0:v:0)
+    local args=(-nostdin -y -hide_banner -loglevel warning -threads "$cpus" -i "$f" -map "0:$v_index")
     local sel_audio_count mapped_audio=0 i=0 a_idx a_lang
     sel_audio_count="$(printf '%s' "$meta_json" | jq -r '.selected_audio | length')"
     local has_any_audio
@@ -902,7 +1237,7 @@ cmd_ingest() {
       local first_audio_lang
       first_audio_lang="$(printf '%s' "$meta_json" | jq -r '.first_audio_lang // "und"')"
       if [[ -z "$first_audio_lang" || "$first_audio_lang" == "und" ]]; then
-        args+=(-map 0:a:0? "-metadata:s:a:0" "language=${req_langs[0]}")
+        args+=(-map 0:a:0? "-metadata:s:a:0" "language=$default_und_lang")
       else
         args+=(-map 0:a:0?)
       fi
@@ -911,22 +1246,16 @@ cmd_ingest() {
 
     if [[ "$chosen_mode" == "remux" ]]; then
       args+=(-c:v copy)
-      if [[ "$v_codec" == "hevc" ]]; then
+      if [[ "$out_ext" == "mp4" && "$v_codec" == "hevc" ]]; then
         args+=(-tag:v hvc1)
       fi
     else
-      local vf_parts=()
-      if (( needs_scale == 1 )); then
-        vf_parts+=("scale='min(${max_width},iw)':'min(${max_height},ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2")
-      fi
-      if [[ "$tonemap" == "sdr" && "$is_hdr" -eq 1 ]]; then
-        vf_parts+=("zscale=pin=bt2020:min=bt2020nc:tin=${v_transfer}:rin=tv:p=bt2020:m=bt2020nc:t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=p=bt709:t=bt709:m=bt709:r=tv,format=yuv420p")
-      else
-        vf_parts+=("format=yuv420p")
-      fi
       local vf_chain
-      vf_chain="$(IFS=,; echo "${vf_parts[*]}")"
-      args+=(-vf "$vf_chain" -c:v libx265 -crf "$crf" -preset "$preset" -x265-params "pools=$cpus" -tag:v hvc1)
+      vf_chain="$(build_vf_chain "$needs_scale" "$max_width" "$max_height" "$tonemap" "$is_hdr" "$v_transfer")"
+      args+=(-vf "$vf_chain" -c:v libx265 -crf "$crf" -preset "$preset" -x265-params "pools=$cpus")
+      if [[ "$out_ext" == "mp4" ]]; then
+        args+=(-tag:v hvc1)
+      fi
     fi
 
     if (( mapped_audio >= 1 )); then
@@ -941,104 +1270,190 @@ cmd_ingest() {
       done
     fi
 
-    args+=(-movflags +faststart -f mp4 "$tmp_mp4")
-
-    local s_eng_idx s_eng_codec s_fre_idx s_fre_codec
+    local s_eng_idx="" s_eng_codec="" s_fre_idx="" s_fre_codec=""
     local tmp_en_srt="" final_en_srt="" tmp_fr_srt="" final_fr_srt=""
-    s_eng_idx="$(printf '%s' "$meta_json" | jq -r '.sub_eng.index // empty')"
-    s_eng_codec="$(printf '%s' "$meta_json" | jq -r '.sub_eng.codec // empty')"
-    s_fre_idx="$(printf '%s' "$meta_json" | jq -r '.sub_fra.index // empty')"
-    s_fre_codec="$(printf '%s' "$meta_json" | jq -r '.sub_fra.codec // empty')"
-
-    if [[ -n "$s_eng_idx" && ! -s "$out_dir/$base.en.srt" ]]; then
-      tmp_en_srt="$out_dir/.$base.en.tmp.srt"
-      final_en_srt="$out_dir/$base.en.srt"
-      if [[ "$s_eng_codec" == "subrip" || "$s_eng_codec" == "srt" ]]; then
-        args+=(-map "0:$s_eng_idx" -c:s copy "$tmp_en_srt")
-      else
-        args+=(-map "0:$s_eng_idx" -c:s srt "$tmp_en_srt")
+    if [[ "$out_ext" == "mkv" ]]; then
+      local mkv_sub_count mkv_sub_idx
+      mkv_sub_count="$(printf '%s' "$meta_json" | jq -r '.mkv_sub_indices | length')"
+      for (( i = 0; i < mkv_sub_count; i++ )); do
+        mkv_sub_idx="$(printf '%s' "$meta_json" | jq -r ".mkv_sub_indices[$i]")"
+        args+=(-map "0:$mkv_sub_idx")
+      done
+      if (( mkv_sub_count > 0 )); then
+        args+=(-c:s copy)
       fi
-    fi
-    if [[ -n "$s_fre_idx" && ! -s "$out_dir/$base.fr.srt" ]]; then
-      tmp_fr_srt="$out_dir/.$base.fr.tmp.srt"
-      final_fr_srt="$out_dir/$base.fr.srt"
-      if [[ "$s_fre_codec" == "subrip" || "$s_fre_codec" == "srt" ]]; then
-        args+=(-map "0:$s_fre_idx" -c:s copy "$tmp_fr_srt")
-      else
-        args+=(-map "0:$s_fre_idx" -c:s srt "$tmp_fr_srt")
+      if [[ "$has_font_attachments" == "true" ]]; then
+        args+=(-map 0:t? -c:t copy)
+      fi
+      args+=(-f matroska "$tmp_out")
+    else
+      args+=(-movflags +faststart -f mp4 "$tmp_out")
+      s_eng_idx="$(printf '%s' "$meta_json" | jq -r '.sub_eng.index // empty')"
+      s_eng_codec="$(printf '%s' "$meta_json" | jq -r '.sub_eng.codec // empty')"
+      s_fre_idx="$(printf '%s' "$meta_json" | jq -r '.sub_fra.index // empty')"
+      s_fre_codec="$(printf '%s' "$meta_json" | jq -r '.sub_fra.codec // empty')"
+
+      if [[ -n "$s_eng_idx" && ! -s "$out_dir/$base.en.srt" ]]; then
+        tmp_en_srt="$out_dir/.$base.en.tmp.srt"
+        final_en_srt="$out_dir/$base.en.srt"
+        if [[ "$s_eng_codec" == "subrip" || "$s_eng_codec" == "srt" ]]; then
+          args+=(-map "0:$s_eng_idx" -c:s copy "$tmp_en_srt")
+        else
+          args+=(-map "0:$s_eng_idx" -c:s srt "$tmp_en_srt")
+        fi
+      fi
+      if [[ -n "$s_fre_idx" && ! -s "$out_dir/$base.fr.srt" ]]; then
+        tmp_fr_srt="$out_dir/.$base.fr.tmp.srt"
+        final_fr_srt="$out_dir/$base.fr.srt"
+        if [[ "$s_fre_codec" == "subrip" || "$s_fre_codec" == "srt" ]]; then
+          args+=(-map "0:$s_fre_idx" -c:s copy "$tmp_fr_srt")
+        else
+          args+=(-map "0:$s_fre_idx" -c:s srt "$tmp_fr_srt")
+        fi
       fi
     fi
 
     if (( dry_run == 1 )); then
-      echo "[dry-run] $base: mode=$chosen_mode (v=$v_codec ${v_width}x${v_height} hdr=$is_hdr br=$v_bitrate) langs=$langs_csv audio_mapped=$mapped_audio s_en=${s_eng_idx:-none} s_fr=${s_fre_idx:-none}"
+      dry_run_outputs+=("$final_out")
+      echo "[dry-run] $base: mode=$chosen_mode out=$out_ext (v=$v_codec ${v_width}x${v_height} hdr=$is_hdr br=$v_bitrate ass=$has_ass_sub fonts=$has_font_attachments) langs=$langs_csv audio_mapped=$mapped_audio s_en=${s_eng_idx:-none} s_fr=${s_fre_idx:-none}"
       echo "[dry-run] ffmpeg ${args[*]}"
       processed=$(( processed + 1 ))
       continue
     fi
 
-    if [[ -s "$final_mp4" ]]; then
-      echo "Skipping (exists): $base"
+    if [[ -s "$final_out" ]]; then
+      echo "Skipping (exists): $base.$out_ext"
+      staged_relpaths+=("${final_out#"$stage_dir"/}")
+      rsync_relpaths+=("${final_out#"$stage_dir"/}")
+      if [[ -s "$out_dir/$base.en.srt" ]]; then
+        rsync_relpaths+=("${out_dir#"$stage_dir"}/$base.en.srt")
+        rsync_relpaths[-1]="${rsync_relpaths[-1]#/}"
+      fi
+      if [[ -s "$out_dir/$base.fr.srt" ]]; then
+        rsync_relpaths+=("${out_dir#"$stage_dir"}/$base.fr.srt")
+        rsync_relpaths[-1]="${rsync_relpaths[-1]#/}"
+      fi
       processed=$(( processed + 1 ))
       continue
     fi
 
-    log_msg "ingest $chosen_mode start: $base (v=$v_codec ${v_width}x${v_height} hdr=$is_hdr, langs=$langs_csv, mapped_audio=$mapped_audio)"
+    log_msg "ingest $chosen_mode start: $base (out=$out_ext, v=$v_codec ${v_width}x${v_height} hdr=$is_hdr, langs=$langs_csv, mapped_audio=$mapped_audio, ass=$has_ass_sub, fonts=$has_font_attachments)"
     if ! nice -n 15 ionice -c 3 ffmpeg "${args[@]}" 2>>"$LOG"; then
-      rm -f -- "$tmp_mp4" ${tmp_en_srt:+"$tmp_en_srt"} ${tmp_fr_srt:+"$tmp_fr_srt"}
+      rm -f -- "$tmp_out" ${tmp_en_srt:+"$tmp_en_srt"} ${tmp_fr_srt:+"$tmp_fr_srt"}
       log_msg "ingest FAILED: $base"
       exit 1
     fi
 
-    if [[ ! -s "$tmp_mp4" ]]; then
-      rm -f -- "$tmp_mp4" ${tmp_en_srt:+"$tmp_en_srt"} ${tmp_fr_srt:+"$tmp_fr_srt"}
-      die "Output .mp4 is empty: $base"
+    if [[ ! -s "$tmp_out" ]]; then
+      rm -f -- "$tmp_out" ${tmp_en_srt:+"$tmp_en_srt"} ${tmp_fr_srt:+"$tmp_fr_srt"}
+      die "Output .$out_ext is empty: $base"
     fi
 
-    local out_dur dur_ok
-    out_dur="$(ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 -- "$tmp_mp4" | head -n 1 || echo 0)"
-    dur_ok="$(jq -n --arg s "${src_dur:-0}" --arg o "${out_dur:-0}" '
-      ($s | tonumber? // 0) as $sn |
-      ($o | tonumber? // 0) as $on |
-      if $sn <= 10 then true
-      elif $on <= 0 then false
-      else ((($on - $sn) | if . < 0 then -. else . end) / $sn) <= 0.03 end
-    ')"
-    if [[ "$dur_ok" != "true" ]]; then
-      rm -f -- "$tmp_mp4" ${tmp_en_srt:+"$tmp_en_srt"} ${tmp_fr_srt:+"$tmp_fr_srt"}
-      die "Duration check failed for $base (src=${src_dur}s out=${out_dur}s, >3% drift)"
+    local drift_info
+    if ! drift_info="$(check_duration_drift "$src_dur" "$tmp_out")"; then
+      rm -f -- "$tmp_out" ${tmp_en_srt:+"$tmp_en_srt"} ${tmp_fr_srt:+"$tmp_fr_srt"}
+      die "Duration check failed for $base ($drift_info, >3% drift)"
     fi
 
-    mv -f -- "$tmp_mp4" "$final_mp4"
+    mv -f -- "$tmp_out" "$final_out"
+    staged_relpaths+=("${final_out#"$stage_dir"/}")
+    rsync_relpaths+=("${final_out#"$stage_dir"/}")
     if [[ -n "$tmp_en_srt" && -s "$tmp_en_srt" ]]; then
       mv -f -- "$tmp_en_srt" "$final_en_srt"
+      rsync_relpaths+=("${final_en_srt#"$stage_dir"/}")
     elif [[ -n "$tmp_en_srt" ]]; then
       rm -f -- "$tmp_en_srt"
     fi
     if [[ -n "$tmp_fr_srt" && -s "$tmp_fr_srt" ]]; then
       mv -f -- "$tmp_fr_srt" "$final_fr_srt"
+      rsync_relpaths+=("${final_fr_srt#"$stage_dir"/}")
     elif [[ -n "$tmp_fr_srt" ]]; then
       rm -f -- "$tmp_fr_srt"
     fi
 
-    log_msg "ingest done: $base ($(du -h "$f" | cut -f1) -> $(du -h "$final_mp4" | cut -f1))"
+    log_msg "ingest done: $base ($(du -h -- "$f" | cut -f1) -> $(du -h -- "$final_out" | cut -f1))"
     processed=$(( processed + 1 ))
   done
 
   if (( dry_run == 1 )); then
+    if (( replace_episode_matches == 1 )) && [[ -d "$dest_s3" ]]; then
+      local dro dro_rel dro_dir dro_se ex_file ex_se
+      for dro in "${dry_run_outputs[@]}"; do
+        dro_rel="${dro#"$stage_dir"/}"
+        dro_dir="$(dirname -- "$dro_rel")"
+        dro_se="$(extract_se_pair "$(basename -- "$dro")" || true)"
+        [[ -n "$dro_se" ]] || continue
+        local search_dir="$dest_s3"
+        if [[ "$dro_dir" != "." ]]; then
+          search_dir="$(resolve_under "$dest_s3" "$dro_dir")"
+        fi
+        [[ -d "$search_dir" ]] || continue
+        while IFS= read -r -d $'\0' ex_file; do
+          ex_se="$(extract_se_pair "$(basename -- "$ex_file")" || true)"
+          if [[ "$ex_se" == "$dro_se" && "$ex_file" != "$dest_s3/$dro_rel" ]]; then
+            echo "[dry-run] Would delete existing matching episode ($dro_se): $ex_file"
+          fi
+        done < <(find "$search_dir" -maxdepth 1 -type f \( -iname '*.mp4' -o -iname '*.mkv' -o -iname '*.m4v' -o -iname '*.avi' \) -print0 | sort -z)
+      done
+    fi
     echo "[dry-run] Would rsync $stage_dir/ -> $dest_s3/ (bwlimit=${bwlimit}kB/s)"
     return 0
   fi
 
   find "$stage_dir" -type f -name '.*.tmp.*' -delete
-  local mp4_count zero_count
-  mp4_count="$(count_ext "$stage_dir" mp4)"
-  zero_count="$(find "$stage_dir" -type f -size 0 | wc -l | tr -d '[:space:]')"
-  (( mp4_count >= 1 )) || die "No .mp4 files produced in $stage_dir"
-  (( zero_count == 0 )) || die "Found $zero_count zero-byte file(s) in $stage_dir; aborting rsync"
+  local mp4_count=0 mkv_count=0 st_rel st_path
+  for st_rel in "${staged_relpaths[@]}"; do
+    st_path="$stage_dir/$st_rel"
+    [[ -s "$st_path" ]] || die "Staged output missing or zero-byte: $st_rel"
+    case "$st_rel" in
+      *.mp4) mp4_count=$(( mp4_count + 1 )) ;;
+      *.mkv) mkv_count=$(( mkv_count + 1 )) ;;
+    esac
+  done
+  (( mp4_count + mkv_count >= 1 )) || die "No .mp4/.mkv files produced in $stage_dir"
+  for st_rel in "${rsync_relpaths[@]}"; do
+    [[ -s "$stage_dir/$st_rel" ]] || die "Staged file missing or zero-byte: $st_rel"
+  done
 
   mkdir -p -- "$dest_s3"
-  log_msg "ingest rsync start: $category/$dest_rel ($mp4_count mp4, bwlimit=${bwlimit}kB/s)"
-  ionice -c 3 rsync -r --inplace --remove-source-files --exclude='.*.tmp.*' "--bwlimit=$bwlimit" --info=progress2 -- "$stage_dir/" "$dest_s3/"
+
+  INGEST_MANIFEST_FILE="$(mktemp)"
+  printf '%s\0' "${rsync_relpaths[@]}" > "$INGEST_MANIFEST_FILE"
+
+  log_msg "ingest rsync start: $category/$dest_rel ($mp4_count mp4, $mkv_count mkv, bwlimit=${bwlimit}kB/s)"
+  if ! ionice -c 3 rsync -r --inplace --remove-source-files --from0 "--files-from=$INGEST_MANIFEST_FILE" "--bwlimit=$bwlimit" --info=progress2 -- "$stage_dir/" "$dest_s3/"; then
+    rm -f -- "$INGEST_MANIFEST_FILE"
+    INGEST_MANIFEST_FILE=""
+    die "rsync failed for $category/$dest_rel; old S3 episodes were left untouched"
+  fi
+  rm -f -- "$INGEST_MANIFEST_FILE"
+  INGEST_MANIFEST_FILE=""
+
+  # Delete matched old S3 episodes ONLY AFTER rsync succeeded and replacements exist non-empty in S3.
+  if (( replace_episode_matches == 1 )); then
+    local st_dir st_se target_dir ex_file ex_se removed=0
+    for st_rel in "${staged_relpaths[@]}"; do
+      [[ -s "$dest_s3/$st_rel" ]] || die "Uploaded replacement missing/empty in S3: $dest_s3/$st_rel"
+      st_dir="$(dirname -- "$st_rel")"
+      st_se="$(extract_se_pair "$(basename -- "$st_rel")" || true)"
+      [[ -n "$st_se" ]] || continue
+      target_dir="$dest_s3"
+      if [[ "$st_dir" != "." ]]; then
+        target_dir="$(resolve_under "$dest_s3" "$st_dir")"
+      fi
+      [[ -d "$target_dir" ]] || continue
+      while IFS= read -r -d $'\0' ex_file; do
+        ex_se="$(extract_se_pair "$(basename -- "$ex_file")" || true)"
+        if [[ "$ex_se" == "$st_se" && "$ex_file" != "$dest_s3/$st_rel" ]]; then
+          log_msg "ingest replace-episode-matches delete ($st_se): $ex_file"
+          rm -f -- "$ex_file"
+          removed=$(( removed + 1 ))
+        fi
+      done < <(find "$target_dir" -maxdepth 1 -type f \( -iname '*.mp4' -o -iname '*.mkv' -o -iname '*.m4v' -o -iname '*.avi' \) -print0 | sort -z)
+    done
+    log_msg "ingest replace-episode-matches: removed $removed old file(s) under $category/$dest_rel"
+  fi
+
   find "$stage_dir" -depth -type d -empty -delete
   log_msg "ingest finished: $category/$dest_rel (processed=$processed)"
 }

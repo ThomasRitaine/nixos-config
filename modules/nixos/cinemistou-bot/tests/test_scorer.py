@@ -312,6 +312,138 @@ class TestScorer(unittest.TestCase):
         )
         self.assertFalse(ep_res["candidates"][0]["full_season"])
 
+    def test_expected_series_and_season_reject_spinoffs_and_wrong_season(self) -> None:
+        rel_good = _rel(
+            "Dexter.S02.MULTI.VFF.1080p.WEB.DDP.5.1.H265-TyHD",
+            size_gb=19.0,
+            seeders=288,
+            indexer_id=26,
+            full_season=True,
+        )
+        rel_good["mappedSeriesId"] = 41
+        rel_good["mappedSeasonNumber"] = 2
+
+        rel_orig_sin = _rel(
+            "Dexter.Original.Sin.S01.MULTi.1080p.WEB.x264-FW",
+            size_gb=14.46,
+            seeders=113,
+            indexer_id=26,
+            full_season=True,
+        )
+        rel_new_blood = _rel(
+            "Dexter New Blood.2021.S01.MULTI.1080p.WEB.DDP2.0.H265-TyHD",
+            size_gb=7.74,
+            seeders=11,
+            indexer_id=26,
+            full_season=True,
+        )
+        rel_same_season_wrong_sid = _rel(
+            "Dexter.Original.Sin.S02.MULTI.VFF.1080p.WEB.H265",
+            size_gb=12.0,
+            seeders=50,
+            indexer_id=26,
+            full_season=True,
+        )
+        rel_same_season_wrong_sid["mappedSeriesId"] = 999
+        rel_unknown_rejection = _rel(
+            "Dexter.Resurrection.S02.MULTI.VFF.1080p.WEB.H265",
+            size_gb=12.0,
+            seeders=50,
+            indexer_id=26,
+            full_season=True,
+        )
+        rel_unknown_rejection["rejections"] = ["Unknown Series"]
+
+        res = score_releases(
+            [rel_good, rel_orig_sin, rel_new_blood, rel_same_season_wrong_sid, rel_unknown_rejection],
+            media_type="series",
+            original_lang="eng",
+            requested_lang="french",
+            runtime_min=53,
+            want_full_season=True,
+            season_episode_count=12,
+            indexer_map=INDEXERS,
+            expected_series_id=41,
+            expected_season=2,
+        )
+        self.assertEqual([c["title_clean"] for c in res["candidates"]], [rel_good["title"]])
+        self.assertEqual(res["rejected_summary"].get("wrong_series"), 2)
+        self.assertEqual(res["rejected_summary"].get("wrong_season"), 2)
+
+        rel_range = _rel(
+            "Dexter.S01-S08.COMPLETE.MULTI.VFF.1080p.WEB.H265",
+            size_gb=19.0,
+            seeders=40,
+            indexer_id=26,
+            full_season=True,
+        )
+        rel_range["mappedSeriesId"] = 41
+        rel_range["mappedSeasonNumber"] = 1
+        rel_tag_10bit = _rel("Dexter.S01-10bit.MULTI.VFF.1080p.WEB.H265", size_gb=12.0, seeders=40, indexer_id=26, full_season=True)
+        rel_tag_51 = _rel("Dexter.S01-5.1.MULTI.VFF.1080p.WEB.H265", size_gb=12.0, seeders=40, indexer_id=26, full_season=True)
+        rel_tag_20 = _rel("Dexter.S01-2.0.MULTI.VFF.1080p.WEB.H265", size_gb=12.0, seeders=40, indexer_id=26, full_season=True)
+        range_res = score_releases(
+            [rel_range, rel_tag_10bit, rel_tag_51, rel_tag_20],
+            media_type="series",
+            original_lang="eng",
+            requested_lang="french",
+            runtime_min=53,
+            want_full_season=True,
+            season_episode_count=12,
+            indexer_map=INDEXERS,
+            expected_series_id=41,
+            expected_season=2,
+        )
+        self.assertEqual(range_res["candidates"], [])
+        self.assertEqual(range_res["rejected_summary"].get("wrong_season"), 4)
+
+    def test_expected_episode_filters_and_falls_back_to_season_pack(self) -> None:
+        ep_ok = _rel("Dexter.S02E05.MULTI.VFF.1080p.WEB-DL.H265", size_gb=1.1, seeders=15, indexer_id=26)
+        ep_wrong = _rel("Dexter.S02E15.MULTI.VFF.1080p.WEB-DL.H265", size_gb=1.1, seeders=80, indexer_id=26)
+        ep_fp_720 = _rel("Dexter.S02E01-720p.MULTI.VFF.1080p.WEB-DL.H265", size_gb=1.1, seeders=80, indexer_id=26)
+        ep_fp_10bit = _rel("Dexter.S02E01-10bit.MULTI.VFF.1080p.WEB-DL.H265", size_gb=1.1, seeders=80, indexer_id=26)
+        ep_fp_51 = _rel("Dexter.S02E01-5.1.MULTI.VFF.1080p.WEB-DL.H265", size_gb=1.1, seeders=80, indexer_id=26)
+        ep_fp_265 = _rel("Dexter.S02E01-265.MULTI.VFF.1080p.WEB-DL.H265", size_gb=1.1, seeders=80, indexer_id=26)
+        ep_range_ok = _rel("Dexter.S02.E04\u201306.MULTI.VFF.1080p.WEB-DL.H265", size_gb=2.0, seeders=10, indexer_id=26)
+        pack = _rel("Dexter.S02.MULTI.VFF.1080p.WEB-DL.H265", size_gb=12.0, seeders=200, indexer_id=26, full_season=True)
+
+        # Single-episode match must win over full-season pack; tag false positives rejected.
+        res1 = score_releases(
+            [ep_ok, ep_wrong, ep_fp_720, ep_fp_10bit, ep_fp_51, ep_fp_265, ep_range_ok, pack],
+            media_type="series",
+            original_lang="eng",
+            requested_lang="french",
+            runtime_min=53,
+            season_episode_count=12,
+            indexer_map=INDEXERS,
+            expected_series_id=41,
+            expected_season=2,
+            expected_episode=5,
+        )
+        self.assertEqual(
+            [c["title_clean"] for c in res1["candidates"]],
+            [ep_ok["title"], ep_range_ok["title"]],
+        )
+        self.assertFalse(res1["candidates"][0]["season_pack_for_episode"])
+        self.assertEqual(res1["rejected_summary"].get("wrong_episode"), 5)
+
+        # When no single episode passes, fall back to the matching season pack.
+        res2 = score_releases(
+            [ep_wrong, pack],
+            media_type="series",
+            original_lang="eng",
+            requested_lang="french",
+            runtime_min=53,
+            season_episode_count=12,
+            indexer_map=INDEXERS,
+            expected_series_id=41,
+            expected_season=2,
+            expected_episode=5,
+        )
+        self.assertEqual([c["title_clean"] for c in res2["candidates"]], [pack["title"]])
+        self.assertTrue(res2["candidates"][0]["season_pack_for_episode"])
+        self.assertTrue(res2["tier_used"].endswith("_pack_fallback"))
+
 
 if __name__ == "__main__":
     unittest.main()

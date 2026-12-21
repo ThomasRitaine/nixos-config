@@ -1034,6 +1034,281 @@ class TestWorkerAndHRInvariant(unittest.TestCase):
             finally:
                 db.close()
 
+    def test_compute_dest_rel_respects_existing_folder_and_sonarr_naming(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            s3 = root / "media-s3"
+            (s3 / "series" / "Dexter" / "Season 2").mkdir(parents=True)
+            (s3 / "series" / "Other" / "Season 03").mkdir(parents=True)
+
+            sonarr = mock.Mock()
+            sonarr.get_series.side_effect = lambda sid: {
+                41: {"path": "/media/series/Dexter"},
+                42: {"path": "/media/series/Other"},
+                43: {"path": "/media/series/Fresh"},
+            }[sid]
+            sonarr.get_naming_config.return_value = {"seasonFolderFormat": "Season {season}"}
+
+            db = StateDB(root / "state.db")
+            try:
+                worker = MediaWorker(
+                    db=db,
+                    sonarr=sonarr,
+                    media_s3=s3,
+                    downloads_bot=root / "dl",
+                    fah_marker=root / ".fah-paused",
+                )
+                self.assertEqual(
+                    worker._compute_dest_rel({"media_type": "series", "arr_id": 41, "title": "Dexter", "season_number": 2}),
+                    "Dexter/Season 2",
+                )
+                self.assertEqual(
+                    worker._compute_dest_rel({"media_type": "series", "arr_id": 42, "title": "Other", "season_number": 3}),
+                    "Other/Season 03",
+                )
+                sonarr.get_naming_config.return_value = {"seasonFolderFormat": "Saison {season:00}"}
+                self.assertEqual(
+                    worker._compute_dest_rel({"media_type": "series", "arr_id": 43, "title": "Fresh", "season_number": 4}),
+                    "Fresh/Saison 04",
+                )
+            finally:
+                db.close()
+
+    def test_fah_marker_only_written_when_stop_succeeds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dl_dir = root / "dl"
+            dl_dir.mkdir()
+            (dl_dir / "Movie.2024.mkv").write_bytes(b"0" * (16 * 1024 * 1024))
+            marker = root / ".fah-paused"
+
+            db = StateDB(root / "state.db")
+            try:
+                db.add_user("+33611112222", "Thomas", "wa")
+                torrent = {
+                    "hash": "fah123",
+                    "name": "Movie.2024.mkv",
+                    "content_path": "/downloads/completed/cinemistou-bot/Movie.2024.mkv",
+                    "progress": 1.0,
+                    "amount_left": 0,
+                    "downloaded": 1000,
+                }
+                for case_idx, (is_run, stop_ok, start_ok, expect_during, expect_after, expect_start) in enumerate([
+                    (False, False, True, False, False, False),
+                    (True, False, True, False, False, False),
+                    (True, True, False, True, True, True),
+                    (True, True, True, True, False, True),
+                ]):
+                    if marker.exists():
+                        marker.unlink()
+                    saw_during: list[bool] = []
+                    req = db.create_request(
+                        requester_id="+33611112222",
+                        media_type="movie",
+                        external_id=12345 + case_idx,
+                        arr_id=None,
+                        title=f"Movie{case_idx}",
+                        year=2024,
+                        original_lang="eng",
+                        requested_lang="original",
+                        season_number=None,
+                        status="downloading",
+                        candidate={"size_gb": 2.0, "audio_class": "original", "needs_downscale": True},
+                    )
+                    fah = mock.Mock()
+                    fah.is_running.return_value = is_run
+                    fah.stop.return_value = stop_ok
+                    fah.start.return_value = start_ok
+                    worker = MediaWorker(
+                        db=db,
+                        fah=fah,
+                        jellyfin=mock.Mock(is_configured=mock.Mock(return_value=False)),
+                        ntfy=mock.Mock(),
+                        downloads_bot=dl_dir,
+                        media_s3=root / "media-s3",
+                        fah_marker=marker,
+                        probe_fn=lambda _p: {"audio_langs": {"eng"}, "track_count": 1, "needs_transcode": True},
+                        ingest_runner=lambda _cmd, sd=saw_during: (sd.append(marker.exists()) or (0, "ok")),
+                    )
+                    worker._process_completed(req, torrent)
+                    self.assertEqual(saw_during, [expect_during], msg=f"case {case_idx}")
+                    self.assertEqual(marker.exists(), expect_after, msg=f"case {case_idx}")
+                    if expect_start:
+                        fah.start.assert_called_once()
+                    else:
+                        fah.start.assert_not_called()
+            finally:
+                db.close()
+
+    def test_worker_forwards_episode_and_replace_flags_and_per_episode_dedup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dl_dir = root / "dl"
+            dl_dir.mkdir()
+            (dl_dir / "Dexter.S02E05.mkv").write_bytes(b"0" * (16 * 1024 * 1024))
+            s3 = root / "media-s3"
+            (s3 / "series" / "Dexter" / "Season 2").mkdir(parents=True)
+            captured_cmds: list[list[str]] = []
+
+            db = StateDB(root / "state.db")
+            try:
+                db.add_user("+33611112222", "Thomas", "wa")
+                r5 = db.create_request(
+                    requester_id="+33611112222",
+                    media_type="series",
+                    external_id=79349,
+                    arr_id=41,
+                    title="Dexter",
+                    year=2006,
+                    original_lang="eng",
+                    requested_lang="french",
+                    season_number=2,
+                    status="downloading",
+                    candidate={
+                        "size_gb": 1.0,
+                        "audio_class": "multi_vff",
+                        "_target": {"episode_number": 5, "replace_existing": True},
+                    },
+                )
+                # Different episode in same season must NOT collide; same episode must deduplicate.
+                self.assertIsNone(db.find_active_duplicate("series", 79349, 2, "french", episode_number=7))
+                dup5 = db.find_active_duplicate("series", 79349, 2, "french", episode_number=5)
+                self.assertIsNotNone(dup5)
+                self.assertEqual(dup5["id"], r5["id"])
+
+                sonarr = mock.Mock()
+                sonarr.get_series.return_value = {"path": "/media/series/Dexter"}
+                sonarr.rescan_series.return_value = {}
+                worker = MediaWorker(
+                    db=db,
+                    sonarr=sonarr,
+                    bazarr=mock.Mock(),
+                    jellyfin=mock.Mock(is_configured=mock.Mock(return_value=False)),
+                    ntfy=mock.Mock(),
+                    downloads_bot=dl_dir,
+                    media_s3=s3,
+                    fah_marker=root / ".fah-paused",
+                    probe_fn=lambda _p: {"audio_langs": {"eng", "fra"}, "track_count": 2, "needs_transcode": False},
+                    ingest_runner=lambda cmd: (captured_cmds.append(cmd) or (0, "ok")),
+                )
+                torrent = {
+                    "hash": "ep5hash",
+                    "name": "Dexter.S02E05.mkv",
+                    "content_path": "/downloads/completed/cinemistou-bot/Dexter.S02E05.mkv",
+                    "progress": 1.0,
+                    "amount_left": 0,
+                    "downloaded": 1000,
+                }
+                worker._process_completed(r5, torrent)
+                self.assertEqual(len(captured_cmds), 1)
+                cmd = captured_cmds[0]
+                self.assertIn("Dexter/Season 2", cmd)
+                self.assertIn("--season", cmd)
+                self.assertEqual(cmd[cmd.index("--season") + 1], "2")
+                self.assertIn("--episodes", cmd)
+                self.assertEqual(cmd[cmd.index("--episodes") + 1], "5")
+                self.assertIn("--replace-episode-matches", cmd)
+
+                # Full-season active request MUST cover incoming single-episode request.
+                r_full = db.create_request(
+                    requester_id="+33611112222",
+                    media_type="series",
+                    external_id=79349,
+                    arr_id=41,
+                    title="Dexter",
+                    year=2006,
+                    original_lang="eng",
+                    requested_lang="french",
+                    season_number=3,
+                    status="downloading",
+                    candidate={"size_gb": 12.0, "audio_class": "multi_vff"},
+                )
+                dup_ep_under_full = db.find_active_duplicate("series", 79349, 3, "french", episode_number=5)
+                self.assertIsNotNone(dup_ep_under_full)
+                self.assertEqual(dup_ep_under_full["id"], r_full["id"])
+            finally:
+                db.close()
+
+    def test_retry_uses_season_total_episodes_for_pack_fallback_and_preserves_target(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = StateDB(root / "state.db")
+            try:
+                db.add_user("+33611112222", "Thomas", "wa")
+                req = db.create_request(
+                    requester_id="+33611112222",
+                    media_type="series",
+                    external_id=79349,
+                    arr_id=41,
+                    title="Dexter",
+                    year=2006,
+                    original_lang="eng",
+                    requested_lang="french",
+                    season_number=2,
+                    status="downloading",
+                    torrent_hash="badephash",
+                    candidate={
+                        "size_gb": 1.0,
+                        "episode_count": 1,
+                        "audio_class": "multi_vff",
+                        "_grab": {"guid": "guid-bad-ep", "info_hash": "badephash"},
+                        "_target": {"episode_number": 5, "replace_existing": True},
+                    },
+                )
+                prowlarr = mock.Mock()
+                prowlarr.get_indexers.return_value = {
+                    26: {"name": "C411", "is_french": True, "is_private": True}
+                }
+                prowlarr.fetch_torrent_or_magnet.return_value = (b"d8:announce4:test", None)
+                sonarr = mock.Mock()
+                sonarr.get_series.return_value = {
+                    "seriesType": "standard",
+                    "runtime": 53,
+                    "seasons": [{"seasonNumber": 2, "statistics": {"totalEpisodeCount": 12}}],
+                }
+                sonarr.get_episodes.return_value = [{"id": 3650, "episodeNumber": 5}]
+                sonarr.get_releases.side_effect = [
+                    [],  # episode_id query empty -> triggers season pack fallback
+                    [
+                        {
+                            "guid": "guid-pack-s02",
+                            "title": "Dexter.S02.MULTI.VFF.1080p.WEB.H265",
+                            "indexerId": 26,
+                            "indexer": "C411 (Prowlarr)",
+                            "protocol": "torrent",
+                            "size": int(12.0 * (1024 ** 3)),
+                            "seeders": 40,
+                            "leechers": 1,
+                            "languages": [],
+                            "fullSeason": True,
+                            "downloadUrl": "http://prowlarr:9696/26/download",
+                            "infoHash": "packhashs02",
+                            "mappedSeriesId": 41,
+                            "mappedSeasonNumber": 2,
+                        }
+                    ],
+                ]
+                qbt = mock.Mock()
+                worker = MediaWorker(
+                    db=db,
+                    prowlarr=prowlarr,
+                    sonarr=sonarr,
+                    qbt=qbt,
+                    ntfy=mock.Mock(),
+                    downloads_bot=root / "dl",
+                    media_s3=root / "media-s3",
+                    fah_marker=root / ".fah-paused",
+                )
+                worker._retry_or_fail(req, reason="audio_mismatch")
+                updated = db.get_request(int(req["id"]))
+                self.assertEqual(updated["status"], "downloading")
+                self.assertEqual(updated["torrent_hash"], "packhashs02")
+                self.assertEqual(updated["candidate"]["_target"], {"episode_number": 5, "replace_existing": True})
+                self.assertTrue(updated["candidate"]["season_pack_for_episode"])
+                qbt.add_torrent.assert_called_once()
+            finally:
+                db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

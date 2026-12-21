@@ -469,6 +469,21 @@ class SonarrClient:
     def get_episode_files(self, series_id: int) -> list[dict[str, Any]]:
         return self._request(f"/api/v3/episodefile?seriesId={int(series_id)}", timeout=15.0) or []
 
+    def get_episodes(
+        self,
+        series_id: int,
+        *,
+        season_number: int | None = None,
+    ) -> list[dict[str, Any]]:
+        params: dict[str, Any] = {"seriesId": int(series_id)}
+        if season_number is not None:
+            params["seasonNumber"] = int(season_number)
+        q = urllib.parse.urlencode(params)
+        return self._request(f"/api/v3/episode?{q}", timeout=15.0) or []
+
+    def get_naming_config(self) -> dict[str, Any]:
+        return self._request("/api/v3/config/naming", timeout=10.0) or {}
+
     def add_unmonitored(
         self,
         lookup_item: dict[str, Any],
@@ -505,7 +520,7 @@ class SonarrClient:
             params["seriesId"] = series_id
             params["seasonNumber"] = season_number
         q = urllib.parse.urlencode(params)
-        return self._request(f"/api/v3/release?{q}", timeout=90.0) or []
+        return self._request(f"/api/v3/release?{q}", timeout=150.0) or []
 
     def delete_series(self, series_id: int, *, delete_files: bool = False) -> None:
         q = urllib.parse.urlencode({"deleteFiles": str(delete_files).lower()})

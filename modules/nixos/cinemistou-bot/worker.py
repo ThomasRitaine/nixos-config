@@ -39,6 +39,7 @@ from scorer import normalize_lang, sanitize_title, score_releases
 HOST_DOWNLOADS_BOT = Path(
     "/home/app-manager/applications/cinemistou/qbittorrent-downloads/completed/cinemistou-bot"
 )
+HOST_MEDIA_S3 = Path("/home/app-manager/applications/cinemistou/media-s3")
 CONTAINER_DOWNLOADS_BOT = "/downloads/completed/cinemistou-bot"
 FAH_MARKER = Path("/home/app-manager/applications/cinemistou/req-bot/.fah-paused")
 DEFAULT_MEDIA_BIN = "/run/current-system/sw/bin/cinemistou-media"
@@ -305,6 +306,7 @@ class MediaWorker:
         ntfy: NtfyClient | None = None,
         fah: FoldingAtHomeController | None = None,
         downloads_bot: Path = HOST_DOWNLOADS_BOT,
+        media_s3: Path = HOST_MEDIA_S3,
         fah_marker: Path = FAH_MARKER,
         media_bin: str | None = None,
         probe_fn: Callable[[Path], dict[str, Any]] = _probe_file,
@@ -324,6 +326,7 @@ class MediaWorker:
         self.ntfy = ntfy or NtfyClient(self.resolver, self.secrets)
         self.fah = fah or FoldingAtHomeController()
         self.downloads_bot = downloads_bot
+        self.media_s3 = media_s3
         self.fah_marker = fah_marker
         self.media_bin = media_bin or os.environ.get("CINEMISTOU_MEDIA_BIN", DEFAULT_MEDIA_BIN)
         self.probe_fn = probe_fn
@@ -379,6 +382,30 @@ class MediaWorker:
         self.ntfy.notify_alert(alert_title, f"{req['title']}{yr}: {reason[:260]}")
         self.db.audit("worker", "request_failed", {"request_id": req_id, "reason": reason})
 
+    def _resolve_season_folder(self, series_rel: str, season: int) -> str:
+        series_dir = self.media_s3 / "series" / series_rel
+        unpadded = f"Season {int(season)}"
+        padded = f"Season {int(season):02d}"
+        try:
+            if (series_dir / unpadded).is_dir():
+                return unpadded
+            if (series_dir / padded).is_dir():
+                return padded
+        except OSError:
+            pass
+        try:
+            naming = self.sonarr.get_naming_config() or {}
+            fmt = str(naming.get("seasonFolderFormat") or "")
+            if fmt and "{season" in fmt:
+                return (
+                    fmt.replace("{season:00}", f"{int(season):02d}")
+                    .replace("{season:0}", f"{int(season)}")
+                    .replace("{season}", f"{int(season)}")
+                )
+        except Exception:
+            pass
+        return padded
+
     def _compute_dest_rel(self, req: dict[str, Any]) -> str:
         media_type = str(req["media_type"])
         arr_id = req.get("arr_id")
@@ -398,11 +425,15 @@ class MediaWorker:
                     rel = path[len("/media/series/") :].strip("/")
                     if rel and ".." not in Path(rel).parts:
                         season = req.get("season_number")
-                        return f"{rel}/Season {int(season):02d}" if season is not None else rel
+                        return (
+                            f"{rel}/{self._resolve_season_folder(rel, int(season))}"
+                            if season is not None
+                            else rel
+                        )
         except Exception:
             pass
         if media_type == "series" and req.get("season_number") is not None:
-            return f"{fallback}/Season {int(req['season_number']):02d}"
+            return f"{fallback}/{self._resolve_season_folder(fallback, int(req['season_number']))}"
         return fallback
 
     def _probe_source(self, src_path: Path) -> tuple[dict[str, Any] | None, str]:
@@ -449,6 +480,10 @@ class MediaWorker:
                 media_type = str(req["media_type"])
                 arr_id = int(req["arr_id"])
                 season = req.get("season_number")
+                target = dict(cand.get("_target") or {})
+                target_ep = target.get("episode_number")
+                if target_ep is not None:
+                    target_ep = int(target_ep)
                 if media_type == "movie":
                     raw = self.radarr.get_releases(arr_id)
                     item = self.radarr.get_movie(arr_id)
@@ -464,10 +499,28 @@ class MediaWorker:
                         if len(non_special) != 1:
                             raise ValueError("season_number is required to retry multi-season series")
                         season = int(non_special[0]["seasonNumber"])
-                    raw = self.sonarr.get_releases(arr_id, season_number=season)
+                    if target_ep is not None:
+                        eps = self.sonarr.get_episodes(arr_id, season_number=int(season))
+                        ep_row = next(
+                            (e for e in eps if int(e.get("episodeNumber") or -1) == target_ep),
+                            None,
+                        )
+                        if not ep_row:
+                            raise ValueError(
+                                f"Episode S{int(season):02d}E{target_ep:02d} not found for retry"
+                            )
+                        raw = self.sonarr.get_releases(arr_id, episode_id=int(ep_row["id"]))
+                    else:
+                        raw = self.sonarr.get_releases(arr_id, season_number=season)
                     is_anime = str(item.get("seriesType") or "").lower() == "anime"
                     runtime = int(item.get("runtime") or (24 if is_anime else 45))
-                    ep_cnt = int(cand.get("episode_count") or 10)
+                    ep_cnt = 10
+                    for s in item.get("seasons") or []:
+                        if int(s.get("seasonNumber") or 0) == int(season):
+                            cnt = int(((s.get("statistics") or {}).get("totalEpisodeCount")) or 0)
+                            if cnt > 0:
+                                ep_cnt = cnt
+                            break
 
                 scored = score_releases(
                     raw,
@@ -477,11 +530,41 @@ class MediaWorker:
                     runtime_min=runtime,
                     indexer_map=idx_map,
                     is_anime=is_anime,
-                    want_full_season=(media_type == "series" and season is not None),
+                    want_full_season=(media_type == "series" and season is not None and target_ep is None),
                     seasons_requested=int(cand.get("seasons_requested") or 1),
                     season_episode_count=ep_cnt,
                     limit=10,
+                    expected_series_id=arr_id if media_type == "series" else None,
+                    expected_season=int(season) if (media_type == "series" and season is not None) else None,
+                    expected_episode=target_ep if media_type == "series" else None,
                 )
+                if media_type == "series" and target_ep is not None and not scored["candidates"]:
+                    season_raw = self.sonarr.get_releases(arr_id, season_number=int(season))
+                    seen_keys = {
+                        str(r.get("guid") or r.get("infoHash") or f"{r.get('title')}|{r.get('size')}")
+                        for r in raw
+                    }
+                    merged = list(raw) + [
+                        r
+                        for r in season_raw
+                        if str(r.get("guid") or r.get("infoHash") or f"{r.get('title')}|{r.get('size')}") not in seen_keys
+                    ]
+                    scored = score_releases(
+                        merged,
+                        media_type=media_type,
+                        original_lang=str(req.get("original_lang") or "und"),
+                        requested_lang=str(req.get("requested_lang") or "original"),
+                        runtime_min=runtime,
+                        indexer_map=idx_map,
+                        is_anime=is_anime,
+                        want_full_season=False,
+                        seasons_requested=int(cand.get("seasons_requested") or 1),
+                        season_episode_count=ep_cnt,
+                        limit=10,
+                        expected_series_id=arr_id,
+                        expected_season=int(season),
+                        expected_episode=target_ep,
+                    )
                 for next_cand in scored["candidates"]:
                     ng = next_cand.get("_grab") or {}
                     nh = str(ng.get("info_hash") or "").lower()
@@ -505,6 +588,8 @@ class MediaWorker:
                     # are stored on req["torrent_hash"] and next_cand["_grab"]["guid"].
                     next_cand["_tried_hashes"] = sorted(tried_hashes)
                     next_cand["_tried_guids"] = sorted(tried_guids)
+                    if target:
+                        next_cand["_target"] = dict(target)
                     self.db.update_request(
                         req_id,
                         status="downloading",
@@ -613,25 +698,42 @@ class MediaWorker:
             "--crf",
             "22",
         ]
+        target = cand.get("_target") or {}
+        if target.get("episode_number") is not None:
+            if req.get("season_number") is not None:
+                cmd.extend(["--season", str(int(req["season_number"]))])
+            cmd.extend(["--episodes", str(int(target["episode_number"]))])
+        if target.get("replace_existing"):
+            cmd.append("--replace-episode-matches")
 
         stopped_fah = False
+        wrote_marker = False
         try:
             if needs_slow:
                 try:
-                    self.fah_marker.parent.mkdir(parents=True, exist_ok=True)
-                    self.fah_marker.write_text(f"req-{req_id}\n", encoding="utf-8")
+                    if self.fah.is_running():
+                        self.fah_marker.parent.mkdir(parents=True, exist_ok=True)
+                        self.fah_marker.write_text(f"req-{req_id}\n", encoding="utf-8")
+                        wrote_marker = True
                 except OSError:
                     pass
-                stopped_fah = self.fah.stop()
+                if wrote_marker:
+                    stopped_fah = bool(self.fah.stop())
+                    if not stopped_fah:
+                        try:
+                            self.fah_marker.unlink()
+                        except OSError:
+                            pass
+                        wrote_marker = False
             rc, out = self.ingest_runner(cmd)
         finally:
             if stopped_fah:
-                self.fah.start()
-            if stopped_fah or self.fah_marker.exists():
-                try:
-                    self.fah_marker.unlink()
-                except OSError:
-                    pass
+                restarted = bool(self.fah.start())
+                if restarted and wrote_marker:
+                    try:
+                        self.fah_marker.unlink()
+                    except OSError:
+                        pass
 
         if rc != 0:
             err_tail = out[-500:] if out else f"exit {rc}"
