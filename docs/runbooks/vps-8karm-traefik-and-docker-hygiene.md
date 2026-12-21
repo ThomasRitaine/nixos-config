@@ -12,7 +12,7 @@ Status: **NixOS changes staged locally on branch `agy/infra-cleanups`; no live f
 
 Staged in `modules/nixos/traefik/static.nix` and `modules/nixos/traefik/dynamic/error-pages.yml`:
 - Removed `error-pages@file` from `entryPoints.websecure.http.middlewares` so S3 XML (`garage-s3-api`), Headscale, Authentik, Vaultwarden, Shlink, `*arr`, and JSON APIs preserve their native error responses.
-- HTML-only routers can opt back in individually via Docker label:
+- HTML-only routers can opt back in individually via Docker label (if the router already has `middlewares`, **append** `,error-pages@file` rather than replacing the label):
   ```yaml
   - "traefik.http.routers.<router-name>.middlewares=error-pages@file"
   ```
@@ -37,33 +37,47 @@ Atomic cleanup steps (run as `root` on `vps-8karm`):
 
 ```bash
 set -euo pipefail
+umask 077
 ACME="/var/lib/traefik/certificates/acme.json"
 BACKUP="${ACME}.bak.$(date +%Y%m%d-%H%M%S)"
 TMP="${ACME}.tmp"
+cleanup() { rm -f "$TMP"; }
+trap cleanup EXIT
 
 systemctl stop traefik.service
+# If any command below exits early, restart Traefik manually after inspecting $BACKUP:
+#   systemctl start traefik.service
 cp -a "$ACME" "$BACKUP"
 
 # Inspect cert count and targets before filtering
-jq '.letsencrypt.Certificates | length' "$ACME"
+BEFORE="$(jq '.letsencrypt.Certificates | length' "$ACME")"
+echo "Before cert count: $BEFORE"
 jq -r '.letsencrypt.Certificates[] | select(.domain.main == "vinyle-art.com" or .domain.main == "api.console.dify.thomas.ritaine.com") | "\(.domain.main)\t\(.domain.sans // [])"' "$ACME"
 
 # Drop expired vinyle-art.com and all stale dify certs
 jq '.letsencrypt.Certificates |= map(select(.domain.main != "vinyle-art.com" and .domain.main != "api.console.dify.thomas.ritaine.com"))' "$ACME" > "$TMP"
 
-# Validate JSON & cert count (should drop by 5), then replace atomically
-jq -e '.letsencrypt.Certificates | length' "$TMP"
+# Validate JSON & exact cert drop count (must drop by 5), then replace atomically
+AFTER="$(jq -e '.letsencrypt.Certificates | length' "$TMP")"
+echo "After cert count: $AFTER"
+(( BEFORE - AFTER == 5 )) || { echo "ERROR: expected drop of 5 certs, got $((BEFORE - AFTER)); aborting" >&2; exit 1; }
+
 chown traefik:traefik "$TMP"
 chmod 0600 "$TMP"
 mv -f "$TMP" "$ACME"
 
 systemctl start traefik.service
 sleep 5
-curl -sS http://127.0.0.1:8082/metrics | grep -E 'vinyle-art\.com|dify\.thomas' || echo "Clean: removed certs absent"
+METRICS="$(curl -fsS http://127.0.0.1:8082/metrics)"
+if grep -E 'vinyle-art\.com|dify\.thomas' <<<"$METRICS"; then
+  echo "WARNING: removed certs still present in Traefik metrics" >&2
+  exit 1
+fi
+echo "Clean: removed certs absent"
 journalctl -u traefik -n 30 --no-pager
 ```
 
-*(Variant if you still want to keep the single newest 5-SAN `dify` cert instead of dropping all 4: replace the `select(...)` filter to match only `vinyle-art.com`, then keep the entry matching `(.domain.sans // []) | length == 4` / newest `not_after` via `openssl x509 -noout -enddate` before removing the other 3.)*
+*(Variant if you still want to keep the single newest 5-SAN `dify` cert instead of dropping all 4: filter out `vinyle-art.com`, inspect each `api.console.dify.thomas.ritaine.com` cert's SAN count and expiry via `openssl x509 -noout -enddate`, and exclude the 3 older/4-SAN serials explicitly — SAN count alone matches two certs per group.)*
 
 ## 3. `wordpress-asmane-avocat` 5xx / 499 Log Audit
 
@@ -141,6 +155,7 @@ Proposed `mem_limit:` values for the **38 uncapped containers** across **17 comp
 - 31 running uncapped containers: `23,680 MiB` (`23.125 GiB`)
 - 4 already-capped running containers: `3,712 MiB` (`3.625 GiB`)
 - **Total running caps: `26.75 GiB` (`42.7%` of `62.64 GiB` RAM)**, leaving `~35.9 GiB` for NixOS host services and page cache.
+- 7 exited containers (if all started later): `+6,400 MiB` (`6.25 GiB`), bringing total potential caps to **`33.0 GiB` (`52.7%` of `62.64 GiB` RAM)**.
 
 ### Applying Safely (As `app-manager`)
 
@@ -157,6 +172,7 @@ docker compose up -d
 > **`cinemistou` ordering:** `qbittorrent` shares `gluetun`'s network namespace (`network_mode: service:gluetun`).
 > Apply `gluetun` and `qbittorrent` together with `docker compose up -d` inside `cinemistou/` so `qbittorrent`
 > recreates cleanly against the new `gluetun` namespace without leaving stale network references.
+> Check `qbittorrent`'s `stop_grace_period` (Docker defaults to 10s) so fastresume flushes cleanly while seeding.
 > This preserves `/downloads/completed` and all seeding torrents untouched.
 
 ## 5. Prometheus Scrape Decision (`antoinette`, `box-office`)

@@ -38,9 +38,9 @@ Because `RF=2`, **never restart 2+ Garage nodes simultaneously** while one-time 
 1. **Canary Oracle node (`pharaoh`)**:
    ```bash
    colmena apply --on pharaoh
-   ssh pharaoh-thomas 'systemctl show -p User,Group,ActiveState garage.service && ls -la /var/lib/garage/.chown-garage-v1'
+   ssh pharaoh-thomas 'systemctl show -p User,Group,ActiveState garage.service && ls -la /var/lib/garage-migrations/chown-garage-v1 && systemctl status garage-auto-provision.service --no-pager && journalctl -u garage-auto-provision.service -n 20 --no-pager'
    ```
-   On `vps-8karm`, verify `garage status` shows all 15 healthy and `ResyncQueue = 0`.
+   Verify `ExecStartPre=+garage-migrate-ownership` ran cleanly (check `journalctl -u garage.service -n 30 --no-pager` to confirm `StateDirectory=garage` did not preempt `ionice -c 3 chown -R -P` before rollout to `vps-8karm`!), confirm `garage-auto-provision` logs `already assigned in current layout; skipping staging`, and on `vps-8karm` verify `garage status` shows all 15 healthy and `ResyncQueue = 0`.
 
 2. **Remaining 11 non-`orarm` Oracle nodes** (1–2 nodes per wave, wait for `ResyncQueue = 0` between waves):
    ```bash
@@ -60,33 +60,33 @@ Because `RF=2`, **never restart 2+ Garage nodes simultaneously** while one-time 
 3. **`orarm` (rsync.net FUSE mount)**:
    ```bash
    colmena apply --on orarm
-   ssh orarm-thomas 'systemctl status rclone-rsyncnet-garage.service garage.service --no-pager && stat -c "%a %U:%G" /mnt/garage-rsyncnet-data && systemctl show -p User,Group,BindsTo garage.service'
+   ssh orarm-thomas 'systemctl status rclone-rsyncnet-garage.service garage.service --no-pager && stat -c "%a %U:%G" /mnt/garage-rsyncnet-data && systemctl show -p User,Group,BindsTo garage.service && systemctl show -p Wants rclone-rsyncnet-garage.service'
    ```
-   Confirm `/mnt/garage-rsyncnet-data` reports `700 garage:garage` and `garage.service` runs as `garage:garage` with `BindsTo=rclone-rsyncnet-garage.service`.
+   Confirm `/mnt/garage-rsyncnet-data` reports `700 garage:garage` and `garage.service` runs as `garage:garage` with `BindsTo=rclone-rsyncnet-garage.service` (and `rclone-rsyncnet-garage.service` has `Wants=garage.service` so crash-restart brings `garage` back up). Note: on first apply, `systemd-tmpfiles` may warn if the old root-owned FUSE mount is still active during activation; verify ownership after `rclone-rsyncnet-garage.service` restarts. Test recovery with `sudo systemctl restart rclone-rsyncnet-garage.service` and verify `garage.service` restarts automatically.
 
 4. **`phoenix86` (WD Elements USB HDD)**:
    - Run `sudo nixos-rebuild switch` on `phoenix86` (first start runs `ionice -c 3 chown -R -P garage:garage` on `/mnt/wd-elements/garage-data`; expect ~2–5 min on USB HDD, well within `15min` timeout).
    - Verify via SSH:
      ```bash
      systemctl show -p User,Group,ActiveState garage.service
-     ls -la /var/lib/garage/.chown-garage-v1 /var/lib/garage/.chown-wd-elements-v1
+     ls -la /var/lib/garage-migrations/chown-garage-v1 /var/lib/garage-migrations/chown-wd-elements-v1
      stat -c '%a %U:%G' /mnt/wd-elements/garage-data
      ```
    - Confirm `garage status` shows all 15 healthy and `ResyncQueue = 0`.
 
 5. **`vps-8karm`**:
-   - Run `sudo nixos-rebuild switch` on `vps-8karm` (one-time `ionice -c 3 chown -R -P` over ~629k blocks under Netcup `<30 MB/s` I/O budget).
+   - Run `sudo nixos-rebuild switch` on `vps-8karm` (one-time `ionice -c 3 chown -R -P` over ~629k blocks under Netcup `<30 MB/s` I/O budget; if Netcup IOPS approaches `TimeoutStartSec = "15min"`, `Restart=always` retries before sentinel creation — pre-running `sudo ionice -c 3 chown -R -P garage:garage /var/lib/garage` offline avoids retrying mid-pass).
    - Verify:
      ```bash
      systemctl show -p User,Group,ActiveState garage.service
-     ls -la /var/lib/garage/.chown-garage-v1
+     ls -la /var/lib/garage-migrations/chown-garage-v1
      garage status
      sudo systemctl start --wait garage-auto-provision.service
      journalctl -u garage-auto-provision.service -n 20 --no-pager
      ```
      Confirm `garage-auto-provision` logs `already assigned in current layout; skipping staging` and `garage layout show` has **no** staged changes.
 
-## 3. Node Inventory & Target Zones (5,215.6 GiB total, 512 partitions)
+## 3. Node Inventory & Target Zones (5,215.4 GiB total, 512 partitions)
 
 | Node ID | Hostname | Capacity (assign flag) | Effective / Partitions | Target Zone | Wave | Share of Cluster |
 | --- | --- | --- | --- | --- | --- | --- |

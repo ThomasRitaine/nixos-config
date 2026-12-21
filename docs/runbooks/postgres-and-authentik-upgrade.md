@@ -39,9 +39,10 @@ Keep the original PG 12 named volume mounted nowhere (preserved) and point the u
    ```bash
    sudo systemctl start --wait restic-backups-daily.service
    ```
-2. Dump both custom-format (`-Fc`) and plain SQL from the running PG 12 container into `/home/app-manager/applications/<app>/backups/`:
+2. Dump both custom-format (`-Fc`) and plain SQL from the running PG 12 container into `/home/app-manager/applications/<app>/backups/` (under `umask 077` because Restic backs up `/home/app-manager/applications/`):
    ```bash
    # Run as app-manager (or via root sudo -u app-manager)
+   umask 077
    APP=<app>
    DB_CONT=<pg12-container>
    mkdir -p "/home/app-manager/applications/$APP/backups"
@@ -53,8 +54,8 @@ Keep the original PG 12 named volume mounted nowhere (preserved) and point the u
      > "/home/app-manager/applications/$APP/backups/pre-pg-upgrade.sql"
    ls -lh "/home/app-manager/applications/$APP/backups/"
    ```
-   (For stopped `auto-midjourney`, start only `database-auto-midjourney` temporarily with `docker compose start database-auto-midjourney`, take the dumps above, then stop it again.)
-3. Stop only the app containers (keep DB stopped only after dump finishes):
+   (For stopped `auto-midjourney`, `cd /home/app-manager/applications/auto-midjourney && docker compose start database-auto-midjourney`, take the dumps above, then stop it again.)
+3. Stop the compose stack cleanly (safe now that dumps are complete):
    ```bash
    cd "/home/app-manager/applications/$APP"
    docker compose stop
@@ -63,15 +64,15 @@ Keep the original PG 12 named volume mounted nowhere (preserved) and point the u
    - Change DB `image:` to `postgres:16-alpine` (`authentik`) or `postgres:17-alpine` (`qrcode-redirect`).
    - Point the DB mount `/var/lib/postgresql/data` to a **new** named volume (e.g. `database_pg16` / `database_pg17`) and declare it under top-level `volumes:`. Leave the old volume definition or external volume intact so Docker does not delete it.
    - Verify `POSTGRES_USER`, `POSTGRES_DB`, `POSTGRES_PASSWORD` remain identical.
-5. Start **only** the new DB container and wait for healthy:
+5. Start **only** the new DB container and wait until PostgreSQL finishes `initdb` and accepts connections:
    ```bash
    docker compose up -d <db-service>
+   until docker exec "$DB_CONT" sh -c 'pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"'; do sleep 2; done
    docker compose ps
    ```
-6. Restore globals (skipping duplicate bootstrap role errors if present) and database:
+6. Inspect `pre-pg-globals.sql` before restoring (PG 12 emits `ALTER ROLE ... PASSWORD 'md5...'` which would overwrite the fresh PG 16/17 `scram-sha-256` hash on `$POSTGRES_USER` — only restore non-bootstrap extra roles if any exist, or re-run `ALTER ROLE ... WITH PASSWORD` with `password_encryption = 'scram-sha-256'`), then restore the database:
    ```bash
-   docker exec -i "$DB_CONT" sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"' \
-     < "/home/app-manager/applications/$APP/backups/pre-pg-globals.sql" || true
+   grep -v '^ALTER ROLE ' "/home/app-manager/applications/$APP/backups/pre-pg-globals.sql"
    docker exec -i "$DB_CONT" sh -c 'pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --no-owner --exit-on-error' \
      < "/home/app-manager/applications/$APP/backups/pre-pg-upgrade.dump"
    docker exec "$DB_CONT" sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "REINDEX DATABASE \"$POSTGRES_DB\";" -c "ANALYZE;"'
@@ -104,17 +105,18 @@ Keep the original PG 12 named volume mounted nowhere (preserved) and point the u
 | 7 | `2025.4.x` | PG 16+ strictly required (already on 16); **sessions move to DB** (expect one-time re-login) |
 | 8 | `2025.6.x` | Dependency refresh (Redis 8 / PG 17 defaults); inspect any custom CSS/templates |
 | 9 | `2025.8.x` | **Background task engine reworked** — run during quiet window; check active Celery tasks before stopping |
-| 10 | `2025.10.x` | **Redis removed!** Remove `redis` service, `AUTHENTIK_REDIS__HOST`, and `depends_on: redis` from `docker-compose.yml`; apply with `docker compose up -d --remove-orphans` |
-| 11 | `2025.12.x` | Mobile UI / passkey autofill / CSV export updates |
+| 10 | `2025.10.x` | **Redis removed!** Remove `redis` service, `AUTHENTIK_REDIS__HOST`, and `depends_on: redis` from `docker-compose.yml`; apply with `docker compose up -d --remove-orphans` (expect ~50% higher PG connections) |
+| 11 | `2025.12.x` | **Storage overhaul (`/media` -> `/data/media`)!** Stop stack, `mkdir -p ./data && mv ./media ./data/media`, update **both** `server` and `worker` mounts from `./media:/media` to `./data:/data` (files now served under `/files`; mobile UI / passkey autofill / CSV export updates) |
 | 12 | `2026.2.x` | Python 3.14; `User.ak_groups` deprecated for `User.groups` (0 custom expression policies here) |
-| 13 | `2026.5.x` | 3-month release cadence; account lockdown controls |
-| 14 | `2026.8.x` | Compliance metrics & connector refinements |
-| 15 | `2026.11.x` | Latest 2026 release line; diff local `docker-compose.yml` against upstream template |
+| 13 | `2026.5.x` | 3-month release cadence; account lockdown controls; default bind changed `0.0.0.0` -> `[::]` (verify `127.0.0.1:9000` forward-auth works) |
+| 14 | `2026.8.x` | Compliance metrics & connector refinements; `AUTHENTIK_WEB__BASE_URL` introduced (preview of mandatory requirement) |
+| 15 | `2026.11.x` | **Mandatory `AUTHENTIK_WEB__BASE_URL`!** Set `AUTHENTIK_WEB__BASE_URL=https://sso.thomas.ritaine.com` on `server` and `worker` (refuses to start if empty); diff local `docker-compose.yml` against upstream template |
 
 ### Per-Hop Loop
 
 ```bash
 cd /home/app-manager/applications/authentik
+umask 077
 PREV=<current-tag>
 NEXT=<target-tag>
 
@@ -122,15 +124,18 @@ docker exec authentik-database-authentik-1 sh -c 'pg_dump -U "$POSTGRES_USER" -d
   > "backups/authentik-${PREV}.dump"
 
 # Update server + worker image tags to ghcr.io/goauthentik/server:${NEXT}
-# (At 2025.10.x, also delete redis service / AUTHENTIK_REDIS__HOST / depends_on: redis)
+# At 2025.10.x: also remove redis service / AUTHENTIK_REDIS__HOST / depends_on: redis
+# At 2025.12.x: docker compose down, mkdir -p ./data && mv ./media ./data/media, change /media -> /data mounts
+# At 2026.11.x: ensure AUTHENTIK_WEB__BASE_URL=https://sso.thomas.ritaine.com is set
 docker compose pull
 docker compose up -d --remove-orphans
+# Confirm actual service names in docker-compose.yml (server vs authentik)
 docker compose logs -f --tail 100 server worker
 ```
 
 ### Verification Gate (Required After Every Hop)
 
-1. `docker compose ps` shows `authentik`, `authentik-worker-1`, and `authentik-database-authentik-1` all `healthy`.
+1. `docker compose ps` shows `authentik`, `authentik-worker-1`, and `authentik-database-authentik-1` all `Up` / `healthy` (verify healthchecks exist in `docker-compose.yml`).
 2. Health endpoint returns `200`:
    ```bash
    curl -sSI https://sso.thomas.ritaine.com/-/health/live/
