@@ -317,8 +317,16 @@ cmd_swap() {
   (( media_count >= 1 )) || die "No .mp4/.mkv files in $src_dir"
   (( zero_count == 0 )) || die "Found $zero_count zero-byte file(s) in $src_dir; aborting swap"
 
+  local -a delete_dst_new=() delete_s3_old=() uploaded_src=() uploaded_dst=()
+  local up_file up_rel
+  while IFS= read -r -d $'\0' up_file; do
+    up_rel="${up_file#"$src_dir"/}"
+    uploaded_src+=("$up_file")
+    uploaded_dst+=("$dst_dir/$up_rel")
+  done < <(find "$src_dir" -type f -size +0c -print0 | sort -z)
+
   if [[ -n "$delete_ext" ]]; then
-    local up_media rel rel_base s3_old deleted=0
+    local up_media rel rel_base s3_old matched=0
     while IFS= read -r -d $'\0' up_media; do
       rel="${up_media#"$src_dir"/}"
       rel_base="${rel%.*}"
@@ -327,16 +335,18 @@ cmd_swap() {
         if (( dry_run == 1 )); then
           echo "[dry-run] Would delete: $s3_old"
         else
-          rm -f -- "$s3_old"
+          delete_dst_new+=("$dst_dir/$rel")
+          delete_s3_old+=("$s3_old")
         fi
-        deleted=$(( deleted + 1 ))
+        matched=$(( matched + 1 ))
       fi
     done < <(find "$src_dir" -type f \( -name '*.mp4' -o -name '*.mkv' \) -size +0c -print0 | sort -z)
-    log_msg "swap $category/$name: matched $deleted .$delete_ext file(s) for deletion (dry_run=$dry_run)"
+    log_msg "swap $category/$name: matched $matched .$delete_ext file(s) for post-upload deletion (dry_run=$dry_run)"
   fi
 
+  # Omit --remove-source-files so a partial failure leaves sources intact for retry reconciliation.
   local rsync_args=(
-    -r --inplace --remove-source-files
+    -r --inplace
     "--bwlimit=$bwlimit"
     --info=progress2
   )
@@ -348,6 +358,22 @@ cmd_swap() {
   ionice -c 3 rsync "${rsync_args[@]}" -- "$src_dir/" "$dst_dir/"
 
   if (( dry_run == 0 )); then
+    if (( ${#delete_s3_old[@]} > 0 )); then
+      local i deleted=0
+      for i in "${!delete_s3_old[@]}"; do
+        if [[ -s "${delete_dst_new[$i]}" && -f "${delete_s3_old[$i]}" ]]; then
+          rm -f -- "${delete_s3_old[$i]}"
+          deleted=$(( deleted + 1 ))
+        fi
+      done
+      log_msg "swap $category/$name: deleted $deleted .$delete_ext original(s) after upload"
+    fi
+    local j
+    for j in "${!uploaded_src[@]}"; do
+      if [[ -s "${uploaded_dst[$j]}" && -f "${uploaded_src[$j]}" ]]; then
+        rm -f -- "${uploaded_src[$j]}"
+      fi
+    done
     find "$src_dir" -depth -type d -empty -delete
     log_msg "swap done: $category/$name"
   else
