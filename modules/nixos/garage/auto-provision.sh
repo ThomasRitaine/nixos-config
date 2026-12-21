@@ -24,19 +24,30 @@ if [[ -z "$LOCAL_NODE_ID" ]]; then
   exit 1
 fi
 
-if [[ "$GARAGE_HOSTNAME" != "vps-8karm" && -r "$BOOTSTRAP_PEERS_FILE" ]]; then
-  mapfile -t peers < <(grep -v '^[[:space:]]*$' "$BOOTSTRAP_PEERS_FILE" || true)
-  if (( ${#peers[@]} > 0 )); then
-    garage node connect "${peers[@]}" || true
+if [[ "$GARAGE_HOSTNAME" != "vps-8karm" ]]; then
+  if [[ -r "$BOOTSTRAP_PEERS_FILE" ]]; then
+    mapfile -t peers < <({
+      grep -v '^[[:space:]]*#' "$BOOTSTRAP_PEERS_FILE" | tr -s '[:space:]' '\n' | grep -v '^$'
+    } || true)
+    for peer in "${peers[@]}"; do
+      # garage node connect accepts exactly one <node> positional argument.
+      garage node connect "$peer" || echo "warn: failed to connect to peer $peer" >&2
+    done
   fi
 
-  for _ in $(seq 1 5); do
+  synced=0
+  for _ in $(seq 1 10); do
     if layout_check="$(garage json-api GetClusterLayout 2>/dev/null)" && \
       jq -e '.version > 0' >/dev/null 2>&1 <<<"$layout_check"; then
+      synced=1
       break
     fi
     sleep 3
   done
+  if (( synced == 0 )); then
+    echo "Refusing to stage on $GARAGE_HOSTNAME: cluster layout version is still 0 after peer sync timeout" >&2
+    exit 1
+  fi
 fi
 
 LAYOUT_JSON="$(garage json-api GetClusterLayout)"

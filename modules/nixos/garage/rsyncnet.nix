@@ -29,7 +29,10 @@ lib.mkIf (config.networking.hostName == "orarm") {
     description = "Rclone VFS Mount for Garage Data";
     wantedBy = [ "multi-user.target" ];
     after = [ "network-online.target" ];
-    wants = [ "network-online.target" ];
+    wants = [
+      "network-online.target"
+      "garage.service"
+    ];
     serviceConfig = {
       Type = "simple";
       ExecStart = pkgs.writeShellScript "rclone-mount" ''

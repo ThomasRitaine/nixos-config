@@ -24,7 +24,7 @@ in
 
   systemd.services.garage = {
     unitConfig.RequiresMountsFor = [ "/mnt/wd-elements" ];
-    serviceConfig.ExecStartPre = [
+    serviceConfig.ExecStartPre = lib.mkAfter [
       "+${prepareWdElementsGarage}/bin/prepare-wd-elements-garage"
     ];
   };
