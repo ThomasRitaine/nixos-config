@@ -11,8 +11,4 @@
       HUB_URL = "http://vps-8karm.internal:8090";
     };
   };
-
-  networking.firewall = {
-    allowedTCPPorts = [ 45876 ];
-  };
 }
