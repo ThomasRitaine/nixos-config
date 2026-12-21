@@ -15,6 +15,7 @@ import sqlite3
 import sys
 import threading
 import time
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +37,9 @@ RUN_DIR = Path(os.environ.get("XDG_RUNTIME_DIR", str(CACHE_DIR))) / "personal-me
 MAX_QUERY_CHARS = 4000
 MAX_USER_TURNS = 2
 TRANSCRIPT_TAIL_LINES = 250
+TRANSCRIPT_TAIL_BYTES = 512 * 1024
+MAX_POST_BYTES = 1024 * 1024
+MAX_TRACKED_CONVS = 256
 TOP_K = 8
 MAX_RULE_BYTES = 24000
 IGNORE_TOOLS = {"run_command", "view_file", "read_file", "write_to_file", "code_action"}
@@ -117,20 +121,24 @@ class MemoryStore:
                 stat = md_path.stat()
                 if stat.st_size > 2 * 1024 * 1024:
                     continue
-                raw = md_path.read_text(encoding="utf-8", errors="replace")
-                chash = sha256_hex(raw)
 
                 with self.lock:
                     existing = self.db.execute(
                         "SELECT file_id, mtime_ns, content_hash FROM files WHERE group_name=? AND rel_path=?",
                         (group, rel_path),
                     ).fetchone()
-                    if (
-                        existing
-                        and existing["mtime_ns"] == stat.st_mtime_ns
-                        and existing["content_hash"] == chash
-                    ):
+                    if existing and existing["mtime_ns"] == stat.st_mtime_ns:
                         continue
+
+                raw = md_path.read_text(encoding="utf-8", errors="replace")
+                chash = sha256_hex(raw)
+                if existing and existing["content_hash"] == chash:
+                    with self.lock, self.db:
+                        self.db.execute(
+                            "UPDATE files SET mtime_ns=? WHERE file_id=?",
+                            (stat.st_mtime_ns, existing["file_id"]),
+                        )
+                    continue
 
                 meta, body = parse_memory_file(raw)
                 desc = str(meta.get("description", "") or "").strip()
@@ -324,8 +332,17 @@ def build_query_from_transcript(
         return (
             f"User: {last_user_input}"[:MAX_QUERY_CHARS] if last_user_input else ""
         ), 0
-    with open(transcript_path, "r", encoding="utf-8", errors="replace") as f:
-        lines = f.readlines()[-TRANSCRIPT_TAIL_LINES:]
+    with open(transcript_path, "rb") as f:
+        f.seek(0, os.SEEK_END)
+        size = f.tell()
+        start = max(0, size - TRANSCRIPT_TAIL_BYTES)
+        f.seek(start)
+        if start > 0:
+            f.seek(start - 1)
+            if f.read(1) != b"\n":
+                f.readline()  # discard partial first line
+        raw_tail = deque(f, maxlen=TRANSCRIPT_TAIL_LINES)
+    lines = [b.decode("utf-8", errors="replace") for b in raw_tail]
 
     steps, last_ckpt = [], -1
     for idx, line in enumerate(lines):
@@ -405,8 +422,21 @@ def make_handler(
         def do_POST(self) -> None:
             if not self._auth():
                 return self._send(401, {"error": "unauthorized"})
-            length = int(self.headers.get("Content-Length", "0"))
-            payload = json.loads(self.rfile.read(length) or b"{}")
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                return self._send(400, {"error": "invalid content-length"})
+            if length < 0:
+                return self._send(400, {"error": "invalid content-length"})
+            if length > MAX_POST_BYTES:
+                return self._send(413, {"error": "payload too large"})
+            try:
+                raw_body = self.rfile.read(length) if length > 0 else b""
+                payload = json.loads(raw_body or b"{}")
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                return self._send(400, {"error": "invalid json"})
+            if not isinstance(payload, dict):
+                return self._send(400, {"error": "expected json object"})
 
             if self.path == "/reindex":
                 return self._send(200, store.reindex_all())
@@ -428,17 +458,26 @@ def make_handler(
             if not query_text:
                 return self._send(200, {})
 
-            if store.epoch_checkpoint.get(conv_id) != ckpt:
-                store.epoch_checkpoint[conv_id] = ckpt
-                store.epoch_seen[conv_id] = set()
+            with store.lock:
+                if store.epoch_checkpoint.get(conv_id) != ckpt:
+                    store.epoch_checkpoint.pop(conv_id, None)
+                    store.epoch_checkpoint[conv_id] = ckpt
+                    store.epoch_seen.pop(conv_id, None)
+                    store.epoch_seen[conv_id] = set()
+                    while len(store.epoch_checkpoint) > MAX_TRACKED_CONVS:
+                        oldest = next(iter(store.epoch_checkpoint))
+                        store.epoch_checkpoint.pop(oldest, None)
+                        store.epoch_seen.pop(oldest, None)
+                seen_snapshot = set(store.epoch_seen.setdefault(conv_id, set()))
 
-            seen = store.epoch_seen.setdefault(conv_id, set())
             inject_steps: list[dict[str, Any]] = []
+            newly_seen: list[str] = []
 
             for pinned in store.get_conversation_pinned(conv_id):
                 key = f"pinned:{pinned['path']}"
-                if key not in seen:
-                    seen.add(key)
+                if key not in seen_snapshot:
+                    seen_snapshot.add(key)
+                    newly_seen.append(key)
                     inject_steps.append(
                         {
                             "systemMessage": {
@@ -454,12 +493,13 @@ def make_handler(
             hits = [
                 h
                 for h in store.search(query_text, limit=TOP_K)
-                if h["path"] not in seen
+                if h["path"] not in seen_snapshot
             ]
             if hits:
                 lines = ["=== MEMORIES ==="]
                 for h in hits:
-                    seen.add(h["path"])
+                    seen_snapshot.add(h["path"])
+                    newly_seen.append(h["path"])
                     ts = time.strftime(
                         "%Y-%m-%d %H:%M UTC", time.gmtime(h["mtime_ns"] / 1e9)
                     )
@@ -476,6 +516,11 @@ def make_handler(
                         }
                     }
                 )
+
+            if newly_seen:
+                with store.lock:
+                    if store.epoch_checkpoint.get(conv_id) == ckpt:
+                        store.epoch_seen.setdefault(conv_id, set()).update(newly_seen)
 
             self._send(200, {"injectSteps": inject_steps} if inject_steps else {})
 
@@ -504,17 +549,24 @@ def main() -> None:
 
     srv = Server(("127.0.0.1", 0), make_handler(store, token))
     token_file, port_file = RUN_DIR / "hook_token", RUN_DIR / "hook_port"
-    token_file.write_text(token, encoding="utf-8")
-    os.chmod(token_file, 0o600)
+    fd = os.open(token_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as tf:
+        tf.write(token)
     port_file.write_text(str(srv.server_address[1]), encoding="utf-8")
 
     def shutdown(_s: int, _f: Any) -> None:
         stop_ev.set()
-        srv.shutdown()
+        threading.Thread(target=srv.shutdown, daemon=True).start()
 
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)
-    srv.serve_forever()
+    try:
+        srv.serve_forever()
+    finally:
+        srv.server_close()
+        with store.lock:
+            store.db.close()
 
 
 if __name__ == "__main__":
