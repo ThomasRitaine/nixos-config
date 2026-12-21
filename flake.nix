@@ -119,12 +119,6 @@
             inputs.home-manager.nixosModules.default
           ];
         };
-        winix = nixpkgs.lib.nixosSystem {
-          specialArgs = { inherit inputs; };
-          modules = [
-            ./hosts/winix/configuration.nix
-          ];
-        };
       };
 
       homeConfigurations = { };
