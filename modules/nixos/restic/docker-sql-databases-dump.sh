@@ -1,8 +1,19 @@
 #!/usr/bin/env bash
 
+umask 077
+
 # Configuration
 APPS_ROOT="/home/app-manager/applications"
 DATE_FORMAT="+%Y-%m-%d %H:%M:%S"
+FAILURES=0
+TMP_OUTPUT=""
+ERROR_LOG=""
+
+cleanup_temps() {
+  [[ -n "$TMP_OUTPUT" ]] && rm -f "$TMP_OUTPUT"
+  [[ -n "$ERROR_LOG" ]] && rm -f "$ERROR_LOG"
+}
+trap cleanup_temps EXIT
 
 # Helper function for logging
 log() {
@@ -19,19 +30,20 @@ fi
 
 log "INFO" "Starting database dump process in $APPS_ROOT"
 
-# 2. Iterate through all subdirectories
-find "$APPS_ROOT" -mindepth 1 -maxdepth 1 -type d | sort | while read -r app_dir; do
+# 2. Iterate through all subdirectories (no pipe subshell so FAILURES persists)
+while IFS= read -r app_dir; do
 
   APP_NAME=$(basename "$app_dir")
   COMPOSE_FILE=""
 
-  # Check for docker-compose.yml or docker-compose.yaml
-  if [[ -f "$app_dir/docker-compose.yml" ]]; then
-    COMPOSE_FILE="docker-compose.yml"
-  elif [[ -f "$app_dir/docker-compose.yaml" ]]; then
-    COMPOSE_FILE="docker-compose.yaml"
-  else
-    # Silently skip directories without compose files (unless you want to log these too)
+  # Check for compose v1/v2 filenames
+  for candidate in docker-compose.yml docker-compose.yaml compose.yml compose.yaml; do
+    if [[ -f "$app_dir/$candidate" ]]; then
+      COMPOSE_FILE="$candidate"
+      break
+    fi
+  done
+  if [[ -z "$COMPOSE_FILE" ]]; then
     continue
   fi
 
@@ -39,11 +51,10 @@ find "$APPS_ROOT" -mindepth 1 -maxdepth 1 -type d | sort | while read -r app_dir
   cd "$app_dir" || continue
 
   # 3. Find Containers
-  # We use a flag to track if we found any DBs in this specific app
   DB_FOUND_IN_APP=false
 
   # Get running services
-  SERVICES=$(docker compose ps --format '{{.Service}}|{{.Image}}|{{.Name}}' 2>/dev/null)
+  SERVICES=$(docker compose ps --format '{{.Service}}|{{.Image}}|{{.Name}}' 2>/dev/null || true)
 
   if [[ -z "$SERVICES" ]]; then
     log "WARN" "[$APP_NAME] No running containers found (checked $COMPOSE_FILE)."
@@ -56,7 +67,8 @@ find "$APPS_ROOT" -mindepth 1 -maxdepth 1 -type d | sort | while read -r app_dir
     [[ -z "$container" ]] && continue
 
     OUTPUT_FILE="$app_dir/${service}.sql"
-    ERROR_LOG="/tmp/${container}_error.log"
+    TMP_OUTPUT=""
+    ERROR_LOG=""
     DUMPED=false
 
     # --- STRATEGY: POSTGRESQL ---
@@ -65,20 +77,33 @@ find "$APPS_ROOT" -mindepth 1 -maxdepth 1 -type d | sort | while read -r app_dir
       DB_FOUND_IN_APP=true
 
       # Detect DB User (Default to 'postgres')
-      DB_USER=$(docker exec "$container" printenv POSTGRES_USER)
+      DB_USER=$(docker exec "$container" printenv POSTGRES_USER 2>/dev/null || true)
       [[ -z "$DB_USER" ]] && DB_USER="postgres"
 
       # Detect Password
-      DB_PASS=$(docker exec "$container" printenv POSTGRES_PASSWORD)
+      DB_PASS=$(docker exec "$container" printenv POSTGRES_PASSWORD 2>/dev/null || true)
 
-      # RUN DUMP
-      if docker exec -e PGPASSWORD="$DB_PASS" -u postgres "$container" pg_dumpall --clean --if-exists -U "$DB_USER" >"$OUTPUT_FILE" 2>"$ERROR_LOG"; then
+      TMP_OUTPUT=$(mktemp "$app_dir/.${service}.sql.tmp.XXXXXX")
+      ERROR_LOG=$(mktemp)
+
+      # RUN DUMP atomically so failures never destroy the last good backup
+      if PGPASSWORD="$DB_PASS" docker exec -e PGPASSWORD -u postgres "$container" pg_dumpall --clean --if-exists -U "$DB_USER" >"$TMP_OUTPUT" 2>"$ERROR_LOG" && [[ -s "$TMP_OUTPUT" ]]; then
+        mv -f "$TMP_OUTPUT" "$OUTPUT_FILE"
+        TMP_OUTPUT=""
         DUMPED=true
       else
-        log "ERROR" "[$APP_NAME] Failed to dump $container. Reason: $(head -n 1 "$ERROR_LOG")"
-        rm -f "$OUTPUT_FILE"
+        if [[ -s "$ERROR_LOG" ]]; then
+          reason="$(head -n 1 "$ERROR_LOG")"
+        else
+          reason="dump produced empty output"
+        fi
+        log "ERROR" "[$APP_NAME] Failed to dump $container. Reason: $reason"
+        rm -f "$TMP_OUTPUT"
+        TMP_OUTPUT=""
+        FAILURES=$((FAILURES + 1))
       fi
       rm -f "$ERROR_LOG"
+      ERROR_LOG=""
 
     # --- STRATEGY: MARIADB / MYSQL ---
     elif [[ "$image" == *"mariadb"* ]] || [[ "$image" == *"mysql"* ]]; then
@@ -86,8 +111,8 @@ find "$APPS_ROOT" -mindepth 1 -maxdepth 1 -type d | sort | while read -r app_dir
       DB_FOUND_IN_APP=true
 
       # Detect Password
-      DB_PASS=$(docker exec "$container" printenv MYSQL_ROOT_PASSWORD)
-      [[ -z "$DB_PASS" ]] && DB_PASS=$(docker exec "$container" printenv MARIADB_ROOT_PASSWORD)
+      DB_PASS=$(docker exec "$container" printenv MYSQL_ROOT_PASSWORD 2>/dev/null || true)
+      [[ -z "$DB_PASS" ]] && DB_PASS=$(docker exec "$container" printenv MARIADB_ROOT_PASSWORD 2>/dev/null || true)
 
       if [[ -n "$DB_PASS" ]]; then
         # Determine command
@@ -100,17 +125,31 @@ find "$APPS_ROOT" -mindepth 1 -maxdepth 1 -type d | sort | while read -r app_dir
 
         if [[ -z "$DUMP_CMD" ]]; then
           log "ERROR" "[$APP_NAME] Neither 'mariadb-dump' nor 'mysqldump' found in container $container."
+          FAILURES=$((FAILURES + 1))
           continue
         fi
 
-        # RUN DUMP
-        if docker exec "$container" sh -c "export MYSQL_PWD='$DB_PASS'; $DUMP_CMD -u root --all-databases --single-transaction --skip-dump-date" >"$OUTPUT_FILE" 2>"$ERROR_LOG"; then
+        TMP_OUTPUT=$(mktemp "$app_dir/.${service}.sql.tmp.XXXXXX")
+        ERROR_LOG=$(mktemp)
+
+        # Pass MYSQL_PWD by env name so the password is not exposed in process argv
+        if MYSQL_PWD="$DB_PASS" docker exec -e MYSQL_PWD "$container" "$DUMP_CMD" -u root --all-databases --single-transaction --skip-dump-date >"$TMP_OUTPUT" 2>"$ERROR_LOG" && [[ -s "$TMP_OUTPUT" ]]; then
+          mv -f "$TMP_OUTPUT" "$OUTPUT_FILE"
+          TMP_OUTPUT=""
           DUMPED=true
         else
-          log "ERROR" "[$APP_NAME] Failed to dump $container. Reason: $(head -n 1 "$ERROR_LOG")"
-          rm -f "$OUTPUT_FILE"
+          if [[ -s "$ERROR_LOG" ]]; then
+            reason="$(head -n 1 "$ERROR_LOG")"
+          else
+            reason="dump produced empty output"
+          fi
+          log "ERROR" "[$APP_NAME] Failed to dump $container. Reason: $reason"
+          rm -f "$TMP_OUTPUT"
+          TMP_OUTPUT=""
+          FAILURES=$((FAILURES + 1))
         fi
         rm -f "$ERROR_LOG"
+        ERROR_LOG=""
       else
         log "WARN" "[$APP_NAME] Skipping $container: No ROOT password variable found."
       fi
@@ -129,6 +168,11 @@ find "$APPS_ROOT" -mindepth 1 -maxdepth 1 -type d | sort | while read -r app_dir
     log "INFO" "[$APP_NAME] No database container detected."
   fi
 
-done
+done < <(find "$APPS_ROOT" -mindepth 1 -maxdepth 1 -type d | sort)
+
+if (( FAILURES > 0 )); then
+  log "ERROR" "Database dump process completed with $FAILURES failure(s)."
+  exit 1
+fi
 
 log "INFO" "Database dump process complete."
