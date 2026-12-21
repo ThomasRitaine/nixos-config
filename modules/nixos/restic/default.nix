@@ -103,9 +103,6 @@
       echo "s3:''${BASE_URL}/${config.networking.hostName}" > /run/restic/repo_url
 
       ${lib.optionalString enableAppBackup ''
-        # Generate a dynamic list of directories to ensure new apps are backed up in their own path
-        find /home/app-manager/applications -mindepth 1 -maxdepth 1 -type d > /run/restic/dynamic_paths.txt
-
         # Trigger the SQL dump service synchronously before Restic starts reading the filesystem
         echo "[$(date "+%Y-%m-%d %H:%M:%S")] [INFO] Starting automated SQL export..."
         if ! ${pkgs.systemd}/bin/systemctl start --wait docker-sql-databases-dump.service; then
@@ -117,10 +114,10 @@
     '';
 
     extraBackupArgs = [
-      "--compression max"
+      "--compression auto"
       "--exclude-if-present=.nobackup"
-    ]
-    ++ lib.optional enableAppBackup "--files-from /run/restic/dynamic_paths.txt";
+      "--one-file-system"
+    ];
 
     pruneOpts = [
       "--group-by host"
@@ -131,6 +128,7 @@
 
     timerConfig = {
       OnCalendar = "02:00";
+      RandomizedDelaySec = "30m";
       Persistent = true; # Ensures backup runs at next boot if the machine was off at 02:00
     };
   };
