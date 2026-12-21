@@ -123,12 +123,8 @@
       '';
     };
 
-    # Open RPC and Admin ports.
-    # API ports are accessed via Traefik (localhost) or Tailscale (internal)
-    networking.firewall.allowedTCPPorts = [
-      3901
-      3903
-    ];
+    # RPC (3901) and Admin/Metrics (3903) traverse tailscale0 (trustedInterfaces).
+    # API ports are accessed via Traefik (localhost) or Tailscale (internal).
 
     # Traefik exposing
     environment.etc."traefik/dynamic/garage.yml" = lib.mkIf traefikEnable {
