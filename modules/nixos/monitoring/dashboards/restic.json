@@ -103,7 +103,7 @@
     {
       "datasource": {
         "type": "prometheus",
-        "uid": "Prometheus"
+        "uid": "prometheus-ds-primary"
       },
       "fieldConfig": {
         "defaults": {
@@ -177,7 +177,7 @@
           "refId": "A",
           "datasource": {
             "type": "prometheus",
-            "uid": "Prometheus"
+            "uid": "prometheus-ds-primary"
           }
         }
       ],
@@ -187,7 +187,7 @@
     {
       "datasource": {
         "type": "prometheus",
-        "uid": "Prometheus"
+        "uid": "prometheus-ds-primary"
       },
       "fieldConfig": {
         "defaults": {
@@ -240,7 +240,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "Prometheus"
+            "uid": "prometheus-ds-primary"
           },
           "editorMode": "code",
           "exemplar": true,
@@ -257,7 +257,7 @@
     {
       "datasource": {
         "type": "prometheus",
-        "uid": "Prometheus"
+        "uid": "prometheus-ds-primary"
       },
       "description": "",
       "fieldConfig": {
@@ -308,7 +308,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "Prometheus"
+            "uid": "prometheus-ds-primary"
           },
           "editorMode": "code",
           "exemplar": true,
@@ -325,7 +325,7 @@
     {
       "datasource": {
         "type": "prometheus",
-        "uid": "Prometheus"
+        "uid": "prometheus-ds-primary"
       },
       "description": "",
       "fieldConfig": {
@@ -376,7 +376,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "Prometheus"
+            "uid": "prometheus-ds-primary"
           },
           "editorMode": "code",
           "exemplar": true,
@@ -393,7 +393,7 @@
     {
       "datasource": {
         "type": "prometheus",
-        "uid": "Prometheus"
+        "uid": "prometheus-ds-primary"
       },
       "fieldConfig": {
         "defaults": {
@@ -521,7 +521,7 @@
           "refId": "A",
           "datasource": {
             "type": "prometheus",
-            "uid": "Prometheus"
+            "uid": "prometheus-ds-primary"
           }
         },
         {
@@ -536,7 +536,7 @@
           "refId": "B",
           "datasource": {
             "type": "prometheus",
-            "uid": "Prometheus"
+            "uid": "prometheus-ds-primary"
           }
         }
       ],
@@ -577,7 +577,7 @@
     {
       "datasource": {
         "type": "prometheus",
-        "uid": "Prometheus"
+        "uid": "prometheus-ds-primary"
       },
       "description": "",
       "fieldConfig": {
@@ -639,7 +639,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "Prometheus"
+            "uid": "prometheus-ds-primary"
           },
           "editorMode": "code",
           "exemplar": true,
@@ -684,7 +684,7 @@
     {
       "datasource": {
         "type": "prometheus",
-        "uid": "Prometheus"
+        "uid": "prometheus-ds-primary"
       },
       "description": "",
       "fieldConfig": {
@@ -759,7 +759,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "Prometheus"
+            "uid": "prometheus-ds-primary"
           },
           "exemplar": true,
           "expr": "restic_backup_size_total",
@@ -773,7 +773,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "Prometheus"
+            "uid": "prometheus-ds-primary"
           },
           "editorMode": "code",
           "exemplar": true,
@@ -842,7 +842,7 @@
     {
       "datasource": {
         "type": "prometheus",
-        "uid": "Prometheus"
+        "uid": "prometheus-ds-primary"
       },
       "description": "",
       "fieldConfig": {
@@ -906,7 +906,7 @@
           "refId": "A",
           "datasource": {
             "type": "prometheus",
-            "uid": "Prometheus"
+            "uid": "prometheus-ds-primary"
           }
         }
       ],
@@ -938,7 +938,7 @@
     {
       "datasource": {
         "type": "prometheus",
-        "uid": "Prometheus"
+        "uid": "prometheus-ds-primary"
       },
       "fieldConfig": {
         "defaults": {
@@ -1028,7 +1028,7 @@
           "refId": "A",
           "datasource": {
             "type": "prometheus",
-            "uid": "Prometheus"
+            "uid": "prometheus-ds-primary"
           }
         }
       ],
@@ -1038,7 +1038,7 @@
     {
       "datasource": {
         "type": "prometheus",
-        "uid": "Prometheus"
+        "uid": "prometheus-ds-primary"
       },
       "fieldConfig": {
         "defaults": {
@@ -1121,7 +1121,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "Prometheus"
+            "uid": "prometheus-ds-primary"
           },
           "exemplar": true,
           "expr": "sum by(client_hostname,client_username) (restic_backup_files_total)",
@@ -1138,7 +1138,7 @@
     {
       "datasource": {
         "type": "prometheus",
-        "uid": "Prometheus"
+        "uid": "prometheus-ds-primary"
       },
       "fieldConfig": {
         "defaults": {
@@ -1228,7 +1228,7 @@
           "refId": "A",
           "datasource": {
             "type": "prometheus",
-            "uid": "Prometheus"
+            "uid": "prometheus-ds-primary"
           }
         }
       ],
@@ -1251,7 +1251,7 @@
     {
       "datasource": {
         "type": "prometheus",
-        "uid": "Prometheus"
+        "uid": "prometheus-ds-primary"
       },
       "description": "",
       "fieldConfig": {
@@ -1302,7 +1302,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "Prometheus"
+            "uid": "prometheus-ds-primary"
           },
           "editorMode": "code",
           "exemplar": true,
@@ -1319,7 +1319,7 @@
     {
       "datasource": {
         "type": "prometheus",
-        "uid": "Prometheus"
+        "uid": "prometheus-ds-primary"
       },
       "description": "",
       "fieldConfig": {
@@ -1370,7 +1370,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "Prometheus"
+            "uid": "prometheus-ds-primary"
           },
           "editorMode": "code",
           "exemplar": true,
@@ -1387,7 +1387,7 @@
     {
       "datasource": {
         "type": "prometheus",
-        "uid": "Prometheus"
+        "uid": "prometheus-ds-primary"
       },
       "description": "",
       "fieldConfig": {
@@ -1438,7 +1438,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "Prometheus"
+            "uid": "prometheus-ds-primary"
           },
           "editorMode": "code",
           "exemplar": true,
@@ -1455,7 +1455,7 @@
     {
       "datasource": {
         "type": "prometheus",
-        "uid": "Prometheus"
+        "uid": "prometheus-ds-primary"
       },
       "description": "",
       "fieldConfig": {
@@ -1507,7 +1507,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "Prometheus"
+            "uid": "prometheus-ds-primary"
           },
           "editorMode": "code",
           "exemplar": true,
@@ -1524,7 +1524,7 @@
     {
       "datasource": {
         "type": "prometheus",
-        "uid": "Prometheus"
+        "uid": "prometheus-ds-primary"
       },
       "description": "",
       "fieldConfig": {
@@ -1576,7 +1576,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "Prometheus"
+            "uid": "prometheus-ds-primary"
           },
           "editorMode": "code",
           "exemplar": true,
@@ -1593,7 +1593,7 @@
     {
       "datasource": {
         "type": "prometheus",
-        "uid": "Prometheus"
+        "uid": "prometheus-ds-primary"
       },
       "description": "",
       "fieldConfig": {
@@ -1644,7 +1644,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "Prometheus"
+            "uid": "prometheus-ds-primary"
           },
           "editorMode": "code",
           "exemplar": true,
@@ -1661,7 +1661,7 @@
     {
       "datasource": {
         "type": "prometheus",
-        "uid": "Prometheus"
+        "uid": "prometheus-ds-primary"
       },
       "fieldConfig": {
         "defaults": {
@@ -1744,7 +1744,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "Prometheus"
+            "uid": "prometheus-ds-primary"
           },
           "editorMode": "code",
           "exemplar": true,
@@ -1759,7 +1759,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "Prometheus"
+            "uid": "prometheus-ds-primary"
           },
           "editorMode": "code",
           "expr": "restic_uncompressed_size_total",
@@ -1776,7 +1776,7 @@
     {
       "datasource": {
         "type": "prometheus",
-        "uid": "Prometheus"
+        "uid": "prometheus-ds-primary"
       },
       "fieldConfig": {
         "defaults": {
@@ -1859,7 +1859,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "Prometheus"
+            "uid": "prometheus-ds-primary"
           },
           "editorMode": "code",
           "exemplar": true,
@@ -1878,7 +1878,7 @@
     {
       "datasource": {
         "type": "prometheus",
-        "uid": "Prometheus"
+        "uid": "prometheus-ds-primary"
       },
       "fieldConfig": {
         "defaults": {
@@ -1961,7 +1961,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "Prometheus"
+            "uid": "prometheus-ds-primary"
           },
           "editorMode": "code",
           "exemplar": true,
@@ -1980,7 +1980,7 @@
     {
       "datasource": {
         "type": "prometheus",
-        "uid": "Prometheus"
+        "uid": "prometheus-ds-primary"
       },
       "fieldConfig": {
         "defaults": {
@@ -2063,7 +2063,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "Prometheus"
+            "uid": "prometheus-ds-primary"
           },
           "editorMode": "code",
           "exemplar": true,
@@ -2082,7 +2082,7 @@
     {
       "datasource": {
         "type": "prometheus",
-        "uid": "Prometheus"
+        "uid": "prometheus-ds-primary"
       },
       "description": "",
       "fieldConfig": {
@@ -2166,7 +2166,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "Prometheus"
+            "uid": "prometheus-ds-primary"
           },
           "editorMode": "code",
           "exemplar": true,
@@ -2185,7 +2185,7 @@
     {
       "datasource": {
         "type": "prometheus",
-        "uid": "Prometheus"
+        "uid": "prometheus-ds-primary"
       },
       "description": "",
       "fieldConfig": {
@@ -2269,7 +2269,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "Prometheus"
+            "uid": "prometheus-ds-primary"
           },
           "editorMode": "code",
           "exemplar": true,
@@ -2288,7 +2288,7 @@
     {
       "datasource": {
         "type": "prometheus",
-        "uid": "Prometheus"
+        "uid": "prometheus-ds-primary"
       },
       "description": "",
       "fieldConfig": {
@@ -2372,7 +2372,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "Prometheus"
+            "uid": "prometheus-ds-primary"
           },
           "editorMode": "code",
           "exemplar": true,
@@ -2391,7 +2391,7 @@
     {
       "datasource": {
         "type": "prometheus",
-        "uid": "Prometheus"
+        "uid": "prometheus-ds-primary"
       },
       "description": "",
       "fieldConfig": {
@@ -2475,7 +2475,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "Prometheus"
+            "uid": "prometheus-ds-primary"
           },
           "editorMode": "code",
           "exemplar": true,
@@ -2494,7 +2494,7 @@
     {
       "datasource": {
         "type": "prometheus",
-        "uid": "Prometheus"
+        "uid": "prometheus-ds-primary"
       },
       "description": "",
       "fieldConfig": {
@@ -2578,7 +2578,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "Prometheus"
+            "uid": "prometheus-ds-primary"
           },
           "editorMode": "code",
           "exemplar": true,
@@ -2597,7 +2597,7 @@
     {
       "datasource": {
         "type": "prometheus",
-        "uid": "Prometheus"
+        "uid": "prometheus-ds-primary"
       },
       "description": "",
       "fieldConfig": {
@@ -2681,7 +2681,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "Prometheus"
+            "uid": "prometheus-ds-primary"
           },
           "editorMode": "code",
           "exemplar": true,
@@ -2700,7 +2700,7 @@
     {
       "datasource": {
         "type": "prometheus",
-        "uid": "Prometheus"
+        "uid": "prometheus-ds-primary"
       },
       "description": "",
       "fieldConfig": {
@@ -2784,7 +2784,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "Prometheus"
+            "uid": "prometheus-ds-primary"
           },
           "editorMode": "code",
           "exemplar": true,
