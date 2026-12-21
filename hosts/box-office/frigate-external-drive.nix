@@ -5,6 +5,12 @@
     options = [
       "defaults"
       "noatime"
+      "nofail"
+      "x-systemd.device-timeout=15s"
     ];
   };
+
+  systemd.services.frigate.unitConfig.RequiresMountsFor = [ "/var/lib/frigate/recordings" ];
+
+  services.beszel.agent.environment.EXTRA_FILESYSTEMS = "/var/lib/frigate/recordings";
 }
