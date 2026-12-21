@@ -696,8 +696,12 @@ def _make_handler(state: GatewayState) -> type[BaseHTTPRequestHandler]:
     return Handler
 
 
+class _DaemonThreadingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+
 def create_server(host: str, port: int, state: GatewayState) -> ThreadingHTTPServer:
-    return ThreadingHTTPServer((host, port), _make_handler(state))
+    return _DaemonThreadingHTTPServer((host, port), _make_handler(state))
 
 
 def _build_default_state() -> GatewayState:
