@@ -25,6 +25,12 @@ in
       "isal" # avoids aiohttp missing-isal warning
       "google_translate"
       "radio_browser"
+      # Pre-install deps for LAN/BLE discovery domains so HA (--skip-pip) instantiates
+      # their config flows cleanly instead of crashing with UnknownHandler tracebacks
+      # (allowing them to be ignored once in the UI).
+      "apple_tv"
+      "freebox"
+      "xiaomi_ble"
     ];
 
     customComponents = with pkgs.home-assistant-custom-components; [
