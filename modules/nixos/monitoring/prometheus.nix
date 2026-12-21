@@ -12,8 +12,9 @@ let
     "box-office"
   ];
   allHosts = lib.unique ([ config.networking.hostName ] ++ additionalHosts ++ oracleHosts);
+  garageHosts = lib.remove "box-office" allHosts;
 
-  garageTargets = builtins.map (host: "${host}.internal:3903") allHosts;
+  garageTargets = builtins.map (host: "${host}.internal:3903") garageHosts;
   resticTargets = builtins.map (host: "${host}.internal:9753") allHosts;
   nodeTargets = builtins.map (host: "${host}.internal:9100") allHosts;
 in
@@ -24,7 +25,10 @@ in
 
   services.prometheus = {
     enable = true;
+    listenAddress = "127.0.0.1";
     port = 9090;
+    retentionTime = "30d";
+    extraFlags = [ "--storage.tsdb.retention.size=5GB" ];
     checkConfig = false;
 
     scrapeConfigs = [
@@ -38,6 +42,7 @@ in
       }
       {
         job_name = "garage";
+        scrape_interval = "30s";
         bearer_token_file = "/run/credentials/prometheus.service/garage-token";
         static_configs = [
           {
@@ -47,6 +52,7 @@ in
       }
       {
         job_name = "restic";
+        scrape_interval = "5m";
         static_configs = [
           {
             targets = resticTargets;
