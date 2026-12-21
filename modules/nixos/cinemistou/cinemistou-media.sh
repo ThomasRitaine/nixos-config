@@ -225,7 +225,7 @@ probe_one() {
   echo "File: $(basename "$f") ($(du -h "$f" | cut -f1))"
   ffprobe -hide_banner -loglevel error \
     -show_entries format=duration,bit_rate \
-    -show_entries stream=index,codec_type,codec_name,channels,bit_rate:stream_tags=language \
+    -show_entries stream=index,codec_type,codec_name,pix_fmt,color_primaries,color_transfer,color_space,channels,bit_rate:stream_tags=language:stream_side_data \
     -of default=noprint_wrappers=1 -- "$f"
 }
 
@@ -563,7 +563,7 @@ build_vf_chain() {
     vf_parts+=("scale='min(${max_width},iw)':'min(${max_height},ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2")
   fi
   if [[ "$tonemap" == "sdr" && "$is_hdr" -eq 1 ]]; then
-    vf_parts+=("zscale=pin=bt2020:min=bt2020nc:tin=${v_transfer}:rin=tv:p=bt2020:m=bt2020nc:t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=p=bt709:t=bt709:m=bt709:r=tv,format=yuv420p")
+    vf_parts+=("zscale=pin=bt2020:min=bt2020nc:tin=${v_transfer}:rin=tv:p=bt2020:m=bt2020nc:t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=p=bt709:t=bt709:m=bt709:r=tv,format=yuv420p,sidedata=mode=delete:type=MASTERING_DISPLAY_METADATA,sidedata=mode=delete:type=CONTENT_LIGHT_LEVEL,sidedata=mode=delete:type=DYNAMIC_HDR_PLUS,sidedata=mode=delete:type=DOVI_RPU_BUFFER,sidedata=mode=delete:type=DOVI_METADATA,sidedata=mode=delete:type=DYNAMIC_HDR_VIVID,sidedata=mode=delete:type=AMBIENT_VIEWING_ENVIRONMENT,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv")
   elif [[ "$tonemap" == "keep" && "$is_hdr" -eq 1 ]]; then
     vf_parts+=("format=yuv420p10le")
   else
@@ -835,6 +835,9 @@ cmd_encode() {
       local vf_chain
       vf_chain="$(build_vf_chain "$needs_scale" "$max_width" "$max_height" "$tonemap" "$is_hdr" "$v_transfer")"
       args+=(-vf "$vf_chain" -c:v libx265 -crf "$crf" -preset "$preset" -x265-params "pools=$cpus")
+      if [[ "$tonemap" == "sdr" && "$is_hdr" -eq 1 ]]; then
+        args+=(-color_primaries bt709 -color_trc bt709 -colorspace bt709 -color_range tv)
+      fi
       if [[ "$out_ext" == "mp4" ]]; then
         args+=(-tag:v hvc1)
       fi
@@ -1304,6 +1307,9 @@ cmd_ingest() {
       local vf_chain
       vf_chain="$(build_vf_chain "$needs_scale" "$max_width" "$max_height" "$tonemap" "$is_hdr" "$v_transfer")"
       args+=(-vf "$vf_chain" -c:v libx265 -crf "$crf" -preset "$preset" -x265-params "pools=$cpus")
+      if [[ "$tonemap" == "sdr" && "$is_hdr" -eq 1 ]]; then
+        args+=(-color_primaries bt709 -color_trc bt709 -colorspace bt709 -color_range tv)
+      fi
       if [[ "$out_ext" == "mp4" ]]; then
         args+=(-tag:v hvc1)
       fi
