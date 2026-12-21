@@ -10,14 +10,6 @@
 }:
 let
   domainEscaped = lib.replaceStrings [ "." ] [ "\\." ] domain;
-  garageMigrateOwnership = pkgs.writeShellApplication {
-    name = "garage-migrate-ownership";
-    runtimeInputs = [
-      pkgs.coreutils
-      pkgs.util-linux
-    ];
-    text = builtins.readFile ./migrate-ownership.sh;
-  };
   garageAutoProvision = pkgs.writeShellApplication {
     name = "garage-auto-provision";
     runtimeInputs = [
@@ -118,10 +110,6 @@ in
       Group = "garage";
       Restart = "always";
       RestartSec = "5s";
-      TimeoutStartSec = "15min";
-      ExecStartPre = [
-        "+${garageMigrateOwnership}/bin/garage-migrate-ownership"
-      ];
     };
 
     # Automatically register the node to the cluster when unassigned

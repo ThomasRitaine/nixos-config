@@ -1,14 +1,4 @@
 { lib, pkgs, ... }:
-let
-  prepareWdElementsGarage = pkgs.writeShellApplication {
-    name = "prepare-wd-elements-garage";
-    runtimeInputs = [
-      pkgs.coreutils
-      pkgs.util-linux
-    ];
-    text = builtins.readFile ./prepare-wd-elements-garage.sh;
-  };
-in
 {
   garageAutoCapacity = "1.3T";
   services.garage.settings.data_dir = lib.mkForce [
@@ -24,9 +14,11 @@ in
 
   systemd.services.garage = {
     unitConfig.RequiresMountsFor = [ "/mnt/wd-elements" ];
-    serviceConfig.ExecStartPre = lib.mkAfter [
-      "+${prepareWdElementsGarage}/bin/prepare-wd-elements-garage"
-    ];
+    serviceConfig.ExecStartPre = "+${pkgs.writeShellScript "ensure-wd-elements-garage" ''
+      set -eu
+      ${pkgs.util-linux}/bin/mountpoint -q /mnt/wd-elements
+      ${pkgs.coreutils}/bin/install -d -m 0700 -o garage -g garage /mnt/wd-elements/garage-data
+    ''}";
   };
 
   services.beszel.agent.environment.EXTRA_FILESYSTEMS = "/mnt/wd-elements";
