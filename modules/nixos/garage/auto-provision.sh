@@ -16,11 +16,29 @@ for _ in $(seq 1 30); do
       break
     fi
   fi
-  sleep 2
+  sleep 1
 done
 
 if [[ -z "$LOCAL_NODE_ID" ]]; then
   echo "Timed out waiting for valid Garage node ID on $GARAGE_HOSTNAME" >&2
+  exit 1
+fi
+
+# garage node id reads node_key.pub from disk before garage server binds :3901.
+# Wait until the local RPC endpoint is actually accepting requests.
+rpc_ready=0
+LAYOUT_JSON=""
+for _ in $(seq 1 60); do
+  if LAYOUT_JSON="$(garage json-api GetClusterLayout 2>/dev/null)" && \
+    jq -e 'has("roles") and has("stagedRoleChanges")' >/dev/null 2>&1 <<<"$LAYOUT_JSON"; then
+    rpc_ready=1
+    break
+  fi
+  sleep 1
+done
+
+if (( rpc_ready == 0 )); then
+  echo "Timed out waiting for local Garage RPC endpoint on $GARAGE_HOSTNAME" >&2
   exit 1
 fi
 
@@ -48,10 +66,10 @@ if [[ "$GARAGE_HOSTNAME" != "vps-8karm" ]]; then
     echo "Refusing to stage on $GARAGE_HOSTNAME: cluster layout version is still 0 after peer sync timeout" >&2
     exit 1
   fi
-fi
 
-LAYOUT_JSON="$(garage json-api GetClusterLayout)"
-jq -e 'has("roles") and has("stagedRoleChanges")' >/dev/null <<<"$LAYOUT_JSON"
+  LAYOUT_JSON="$(garage json-api GetClusterLayout)"
+  jq -e 'has("roles") and has("stagedRoleChanges")' >/dev/null <<<"$LAYOUT_JSON"
+fi
 
 if jq -e --arg id "$LOCAL_NODE_ID" 'any(.roles[]?; .id == $id)' >/dev/null <<<"$LAYOUT_JSON"; then
   echo "Node $LOCAL_NODE_ID ($GARAGE_HOSTNAME) already assigned in current layout; skipping staging"
