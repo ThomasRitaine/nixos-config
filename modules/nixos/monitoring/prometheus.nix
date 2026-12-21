@@ -8,8 +8,9 @@
 let
   additionalHosts = [
     "phoenix86"
-    "antoinette"
-    "box-office"
+    # Disabled while long-offline; uncomment to resume scraping if brought back online:
+    # "antoinette" # Offline in Headscale since 2026-07-19 (154d); not in Garage cluster
+    # "box-office" # Offline in Headscale since 2026-08-28 (114d)
   ];
   allHosts = lib.unique ([ config.networking.hostName ] ++ additionalHosts ++ oracleHosts);
   garageHosts = lib.remove "box-office" allHosts;
