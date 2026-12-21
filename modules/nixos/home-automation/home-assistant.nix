@@ -1,5 +1,8 @@
 { config, pkgs, ... }:
 
+let
+  hassDir = config.services.home-assistant.configDir;
+in
 {
   # ---------------------------------------------------------------------------
   # 1. Z-WAVE JS CONFIGURATION
@@ -80,11 +83,12 @@
           "::1"
         ];
       };
-    };
 
-    extraPackages = python3Packages: [
-      pkgs.ffmpeg
-    ];
+      # UI-managed automations, scenes, and scripts
+      "automation ui" = "!include automations.yaml";
+      "scene ui" = "!include scenes.yaml";
+      "script ui" = "!include scripts.yaml";
+    };
 
     extraComponents = [
       "default_config"
@@ -97,7 +101,13 @@
     ];
   };
 
-  systemd.services.home-assistant.serviceConfig.SupplementaryGroups = [ "dialout" ];
+  # Pre-create config dir and UI include files with hass ownership before agenix/startup
+  systemd.tmpfiles.rules = [
+    "d ${hassDir} 0750 hass hass -"
+    "f ${hassDir}/automations.yaml 0644 hass hass -"
+    "f ${hassDir}/scenes.yaml 0644 hass hass -"
+    "f ${hassDir}/scripts.yaml 0644 hass hass -"
+  ];
 
   # ---------------------------------------------------------------------------
   # 4. FIREWALL & BACKUPS
@@ -105,7 +115,6 @@
   networking.firewall.allowedTCPPorts = [
     8123 # Home Assistant Web UI
     1883 # Mosquitto MQTT
-    3000 # Z-Wave JS WebSocket
   ];
 
   networking.firewall.allowedUDPPorts = [
