@@ -8,6 +8,10 @@ http:
       service: "error-pages"
       entryPoints:
         - "websecure"
+      # Explicit empty tls block overrides websecure's default certResolver so
+      # arbitrary unmatched SNI hosts serve Traefik's default cert instead of
+      # triggering Let's Encrypt ACME orders.
+      tls: {}
 
   middlewares:
     error-pages:

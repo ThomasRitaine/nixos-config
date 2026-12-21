@@ -29,10 +29,12 @@
       address = ":443";
       asDefault = true;
       http = {
+        # error-pages@file is opt-in per HTML router so S3 XML (garage-s3-api),
+        # Headscale, Authentik, Vaultwarden, Shlink, *arr, and JSON APIs preserve
+        # their native error payloads.
         middlewares = [
           "nofloc@file"
           "secureHeaders@file"
-          "error-pages@file"
         ];
         tls = { certResolver = "letsencrypt"; };
       };
