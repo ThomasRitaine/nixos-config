@@ -96,13 +96,13 @@ in
         },
         {
           "src": ["autogroup:member"],
-          "dst": ["autogroup:member"],
+          "dst": ["autogroup:self"],
           "ip": ["*"]
         },
         {
           "src": ["autogroup:member"],
           "dst": ["tag:server"],
-          "ip": ["*"]
+          "ip": ["tcp:80", "tcp:443"]
         },
         {
           "src": ["autogroup:member"],
@@ -122,7 +122,7 @@ in
         },
         {
           "src": ["tag:server"],
-          "dst": ["autogroup:member"],
+          "dst": ["group:admin"],
           "ip": ["*"]
         },
         {
