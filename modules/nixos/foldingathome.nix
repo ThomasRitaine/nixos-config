@@ -37,6 +37,18 @@ in
     };
   };
 
-  # Backup
-  services.restic.backups.daily.paths = [ "/var/lib/foldingathome" ];
+  systemd.services.podman-foldingathome.serviceConfig = {
+    Nice = 19;
+    CPUWeight = 10;
+    IOWeight = 10;
+  };
+
+  # Backup (skip ephemeral work units and logs)
+  services.restic.backups.daily = {
+    paths = [ "/var/lib/foldingathome" ];
+    exclude = [
+      "/var/lib/foldingathome/work"
+      "/var/lib/foldingathome/logs"
+    ];
+  };
 }
