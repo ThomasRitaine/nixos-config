@@ -26,31 +26,56 @@ class HelperError(Exception):
     """Validation or docker execution error."""
 
 
-def _truncate_text(text: str, max_bytes: int = MAX_TEXT_BYTES) -> tuple[str, bool]:
+def _truncate_text(
+    text: str,
+    max_bytes: int = MAX_TEXT_BYTES,
+    *,
+    tail: bool = False,
+) -> tuple[str, bool]:
     encoded = text.encode("utf-8", errors="replace")
     if len(encoded) <= max_bytes:
         return text, False
-    return encoded[:max_bytes].decode("utf-8", errors="ignore"), True
+    if not tail:
+        return encoded[:max_bytes].decode("utf-8", errors="ignore"), True
+    start = len(encoded) - max_bytes
+    tail_bytes = encoded[start:]
+    # Drop partial leading line when cutting mid-line, unless it is the only line.
+    if start > 0 and encoded[start - 1 : start] != b"\n":
+        nl = tail_bytes.find(b"\n")
+        if nl != -1 and nl + 1 < len(tail_bytes):
+            tail_bytes = tail_bytes[nl + 1 :]
+    return tail_bytes.decode("utf-8", errors="ignore"), True
 
 
-def _run_docker(docker_bin: str, args: list[str], *, timeout: int = 20) -> subprocess.CompletedProcess[str]:
+def _run_docker(
+    docker_bin: str,
+    args: list[str],
+    *,
+    timeout: int = 20,
+    merge_stderr: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    stdio_kwargs: dict[str, Any] = (
+        {"stdout": subprocess.PIPE, "stderr": subprocess.STDOUT}
+        if merge_stderr
+        else {"capture_output": True}
+    )
     try:
         proc = subprocess.run(
             [docker_bin, *args],
             stdin=subprocess.DEVNULL,
-            capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=timeout,
             check=False,
+            **stdio_kwargs,
         )
     except subprocess.TimeoutExpired as exc:
         raise HelperError(f"docker command timed out after {timeout}s") from exc
     except OSError as exc:
         raise HelperError(f"docker execution failed: {exc}") from exc
     if proc.returncode != 0:
-        detail, _ = _truncate_text((proc.stderr or proc.stdout or "").strip(), 2048)
+        detail, _ = _truncate_text((proc.stderr or proc.stdout or "").strip(), 2048, tail=True)
         raise HelperError(f"docker exited {proc.returncode}: {detail or 'no output'}")
     return proc
 
@@ -154,12 +179,9 @@ def run_helper(args: list[str], cfg: dict[str, Any]) -> dict[str, Any]:
             docker_bin,
             ["logs", "--tail", str(lines), "--timestamps", "--", container],
             timeout=20,
+            merge_stderr=True,
         )
-        # Containers may log to stdout or stderr; merge both cleanly.
-        combined = proc.stdout + (
-            ("\n" if proc.stdout and proc.stderr else "") + proc.stderr if proc.stderr else ""
-        )
-        output, truncated = _truncate_text(combined)
+        output, truncated = _truncate_text(proc.stdout or "", tail=True)
         return {"container": container, "lines_requested": lines, "output": output, "truncated": truncated}
 
     if subcmd == "health":

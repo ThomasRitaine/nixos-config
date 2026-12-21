@@ -79,9 +79,11 @@ class TestDispatch(unittest.TestCase):
         self.assertFalse(dispatch.dispatch({"action": "status", "params": []}, SAMPLE_CFG)["ok"])
 
         captured = []
+        captured_kwargs = []
 
-        def fake_run(argv, **_kwargs):
+        def fake_run(argv, **kwargs):
             captured.append(argv)
+            captured_kwargs.append(kwargs)
             return subprocess.CompletedProcess(argv, 0, stdout="line1\n", stderr="")
 
         with mock.patch("dispatch.subprocess.run", side_effect=fake_run):
@@ -95,6 +97,9 @@ class TestDispatch(unittest.TestCase):
             )
         self.assertTrue(res["ok"])
         self.assertTrue(res_neg["ok"])
+        self.assertEqual(captured_kwargs[0].get("stdout"), subprocess.PIPE)
+        self.assertEqual(captured_kwargs[0].get("stderr"), subprocess.STDOUT)
+        self.assertNotIn("capture_output", captured_kwargs[0])
         self.assertEqual(
             captured[0],
             ["journalctl", "--no-pager", "-o", "short-iso", "-n", "25", "-u", "home-assistant.service", "--since", "-2h"],
@@ -103,6 +108,84 @@ class TestDispatch(unittest.TestCase):
             captured[1],
             ["journalctl", "--no-pager", "-o", "short-iso", "-n", "10", "-u", "home-assistant.service", "--since", "-30m"],
         )
+
+    def test_logs_truncates_tail_on_line_boundary_and_merges_stderr(self) -> None:
+        lines = [f"OLD_{i:04d} " + ("a" * 90) for i in range(400)]
+        lines.append("NEW_É_MARKER_END")
+        payload = "\n".join(lines) + "\n"
+        with mock.patch(
+            "dispatch.subprocess.run",
+            return_value=subprocess.CompletedProcess([], 0, stdout=payload, stderr=None),
+        ) as mrun:
+            res = dispatch.dispatch(
+                {"action": "logs", "params": {"unit": "home-assistant.service", "lines": 401}},
+                SAMPLE_CFG,
+            )
+        self.assertTrue(res["ok"])
+        self.assertEqual(mrun.call_args.kwargs.get("stdout"), subprocess.PIPE)
+        self.assertEqual(mrun.call_args.kwargs.get("stderr"), subprocess.STDOUT)
+        self.assertNotIn("capture_output", mrun.call_args.kwargs)
+        data = res["data"]
+        self.assertTrue(data["truncated"])
+        self.assertLessEqual(len(data["output"].encode("utf-8")), dispatch.MAX_TEXT_BYTES)
+        self.assertTrue(data["output"].endswith("NEW_É_MARKER_END\n"))
+        self.assertNotIn("OLD_0000", data["output"])
+        # First retained line starts cleanly at a full line boundary.
+        first_line = data["output"].splitlines()[0]
+        self.assertTrue(first_line.startswith("OLD_"), first_line)
+
+        # Single line exceeding MAX_TEXT_BYTES still keeps tail without dropping everything.
+        huge_single = "H" * 1000 + "é" * (dispatch.MAX_TEXT_BYTES // 2) + "TAIL_END"
+        out, truncated = dispatch._truncate_text(huge_single, tail=True)
+        self.assertTrue(truncated)
+        self.assertLessEqual(len(out.encode("utf-8")), dispatch.MAX_TEXT_BYTES)
+        self.assertTrue(out.endswith("TAIL_END"))
+        self.assertFalse(out.startswith("HHH"))
+
+    def test_unit_status_and_telemetry_merge_stderr_while_structured_cmds_keep_capture_output(self) -> None:
+        calls = []
+
+        def fake_run(argv, **kwargs):
+            calls.append((argv, kwargs))
+            return subprocess.CompletedProcess(argv, 0, stdout="ok\n", stderr=None)
+
+        with mock.patch("dispatch.subprocess.run", side_effect=fake_run):
+            dispatch.dispatch({"action": "unit_status", "params": {"unit": "home-assistant.service"}}, SAMPLE_CFG)
+            dispatch.dispatch({"action": "hw_check", "params": {"check": "telemetry"}}, SAMPLE_CFG)
+
+        # systemctl status merges stderr; systemctl is-active keeps capture_output=True.
+        self.assertEqual(calls[0][1].get("stdout"), subprocess.PIPE)
+        self.assertEqual(calls[0][1].get("stderr"), subprocess.STDOUT)
+        self.assertTrue(calls[1][1].get("capture_output"))
+        # telemetry journalctl merges stderr.
+        self.assertEqual(calls[2][1].get("stdout"), subprocess.PIPE)
+        self.assertEqual(calls[2][1].get("stderr"), subprocess.STDOUT)
+
+    def test_merged_stderr_nonzero_exit_keeps_error_tail_and_switch_merges_stderr(self) -> None:
+        long_err = ("X" * 3000) + "REAL_FINAL_ERROR"
+        with mock.patch(
+            "dispatch.subprocess.run",
+            return_value=subprocess.CompletedProcess([], 1, stdout=long_err, stderr=None),
+        ):
+            res = dispatch.dispatch(
+                {"action": "logs", "params": {"unit": "home-assistant.service", "lines": 10}},
+                SAMPLE_CFG,
+            )
+        self.assertFalse(res["ok"])
+        self.assertIn("REAL_FINAL_ERROR", res["error"])
+        self.assertNotIn("X" * 2100, res["error"])
+
+        calls = []
+
+        def fake_run(argv, **kwargs):
+            calls.append((argv, kwargs))
+            return subprocess.CompletedProcess(argv, 0, stdout="ok\n", stderr=None)
+
+        with mock.patch("dispatch.subprocess.run", side_effect=fake_run):
+            dispatch.dispatch({"action": "switch_controllers", "params": {"players": ["8bitdo"]}}, SAMPLE_CFG)
+            dispatch.dispatch({"action": "switch_update_metadata", "params": {}}, SAMPLE_CFG)
+        self.assertEqual(calls[0][1].get("stderr"), subprocess.STDOUT)
+        self.assertEqual(calls[1][1].get("stderr"), subprocess.STDOUT)
 
     def test_unit_action_blocks_stopping_tailscaled(self) -> None:
         cfg = dict(SAMPLE_CFG, allowed_units=SAMPLE_CFG["allowed_units"] + ["tailscaled.service"])
@@ -298,15 +381,43 @@ class TestDockerHelper(unittest.TestCase):
         self.assertEqual(out["State"]["HealthStatus"], "healthy")
         self.assertEqual(out["Networks"]["bridge"]["IPAddress"], "172.17.0.2")
 
-    def test_logs_truncates_large_output(self) -> None:
-        big = "X" * (docker_helper.MAX_TEXT_BYTES + 1000)
+    def test_logs_truncates_tail_and_merges_stderr(self) -> None:
+        lines = [f"OLD_{i:04d} " + ("X" * 90) for i in range(400)]
+        lines.append("NEW_Ω_TAIL")
+        big = "\n".join(lines) + "\n"
         with mock.patch(
             "docker_helper.subprocess.run",
-            return_value=subprocess.CompletedProcess([], 0, stdout=big, stderr=""),
-        ):
+            return_value=subprocess.CompletedProcess([], 0, stdout=big, stderr=None),
+        ) as mrun:
             out = docker_helper.run_helper(["logs", "dispatcharr", "50"], self.CFG)
+        self.assertEqual(mrun.call_args.kwargs.get("stdout"), subprocess.PIPE)
+        self.assertEqual(mrun.call_args.kwargs.get("stderr"), subprocess.STDOUT)
+        self.assertNotIn("capture_output", mrun.call_args.kwargs)
         self.assertTrue(out["truncated"])
         self.assertLessEqual(len(out["output"].encode("utf-8")), docker_helper.MAX_TEXT_BYTES)
+        self.assertTrue(out["output"].endswith("NEW_Ω_TAIL\n"))
+        self.assertNotIn("OLD_0000", out["output"])
+        self.assertTrue(out["output"].splitlines()[0].startswith("OLD_"))
+
+        # Single line > MAX_TEXT_BYTES keeps the tail cleanly.
+        single = "A" * (docker_helper.MAX_TEXT_BYTES + 1000) + "END"
+        with mock.patch(
+            "docker_helper.subprocess.run",
+            return_value=subprocess.CompletedProcess([], 0, stdout=single, stderr=None),
+        ):
+            out_single = docker_helper.run_helper(["logs", "dispatcharr", "1"], self.CFG)
+        self.assertTrue(out_single["truncated"])
+        self.assertLessEqual(len(out_single["output"].encode("utf-8")), docker_helper.MAX_TEXT_BYTES)
+        self.assertTrue(out_single["output"].endswith("END"))
+
+        # Structured subcommands keep capture_output=True.
+        with mock.patch(
+            "docker_helper.subprocess.run",
+            return_value=subprocess.CompletedProcess([], 0, stdout="", stderr=""),
+        ) as mps:
+            docker_helper.run_helper(["ps"], self.CFG)
+        self.assertTrue(mps.call_args.kwargs.get("capture_output"))
+        self.assertNotIn("stderr", mps.call_args.kwargs)
 
     def test_main_rejects_duplicate_and_abbrev_config_override(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

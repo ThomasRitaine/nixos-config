@@ -34,12 +34,25 @@ class DispatchError(Exception):
     """Expected validation or operational error returned as structured JSON."""
 
 
-def _truncate_text(text: str, max_bytes: int = MAX_TEXT_BYTES) -> tuple[str, bool]:
+def _truncate_text(
+    text: str,
+    max_bytes: int = MAX_TEXT_BYTES,
+    *,
+    tail: bool = False,
+) -> tuple[str, bool]:
     encoded = text.encode("utf-8", errors="replace")
     if len(encoded) <= max_bytes:
         return text, False
-    truncated = encoded[:max_bytes].decode("utf-8", errors="ignore")
-    return truncated, True
+    if not tail:
+        return encoded[:max_bytes].decode("utf-8", errors="ignore"), True
+    start = len(encoded) - max_bytes
+    tail_bytes = encoded[start:]
+    # Drop partial leading line when cutting mid-line, unless it is the only line.
+    if start > 0 and encoded[start - 1 : start] != b"\n":
+        nl = tail_bytes.find(b"\n")
+        if nl != -1 and nl + 1 < len(tail_bytes):
+            tail_bytes = tail_bytes[nl + 1 :]
+    return tail_bytes.decode("utf-8", errors="ignore"), True
 
 
 def _run_cmd(
@@ -47,17 +60,23 @@ def _run_cmd(
     *,
     timeout: int = 15,
     accept_codes: tuple[int, ...] = (0,),
+    merge_stderr: bool = False,
 ) -> subprocess.CompletedProcess[str]:
+    stdio_kwargs: dict[str, Any] = (
+        {"stdout": subprocess.PIPE, "stderr": subprocess.STDOUT}
+        if merge_stderr
+        else {"capture_output": True}
+    )
     try:
         proc = subprocess.run(
             argv,
             stdin=subprocess.DEVNULL,
-            capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=timeout,
             check=False,
+            **stdio_kwargs,
         )
     except subprocess.TimeoutExpired as exc:
         raise DispatchError(f"Command timed out after {timeout}s") from exc
@@ -66,7 +85,7 @@ def _run_cmd(
 
     if proc.returncode not in accept_codes:
         detail = (proc.stderr or proc.stdout or "").strip()
-        detail, _ = _truncate_text(detail, 2048)
+        detail, _ = _truncate_text(detail, 2048, tail=True)
         raise DispatchError(f"Command exited {proc.returncode}: {detail or 'no output'}")
     return proc
 
@@ -227,8 +246,9 @@ def _action_unit_status(params: dict[str, Any], cfg: dict[str, Any]) -> dict[str
         ["systemctl", "status", "--no-pager", "--lines=20", "--", unit],
         timeout=15,
         accept_codes=(0, 3, 4),
+        merge_stderr=True,
     )
-    output, truncated = _truncate_text(proc.stdout or proc.stderr)
+    output, truncated = _truncate_text(proc.stdout or "", tail=False)
     active_proc = _run_cmd(
         ["systemctl", "is-active", "--", unit],
         timeout=10,
@@ -255,8 +275,8 @@ def _action_logs(params: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
             )
         journal_since = f"-{since}" if REL_SINCE_RE.match(since) else since
         cmd.extend(["--since", journal_since])
-    proc = _run_cmd(cmd, timeout=20, accept_codes=(0,))
-    output, truncated = _truncate_text(proc.stdout)
+    proc = _run_cmd(cmd, timeout=20, accept_codes=(0,), merge_stderr=True)
+    output, truncated = _truncate_text(proc.stdout or "", tail=True)
     return {
         "unit": unit,
         "lines_requested": lines,
@@ -307,8 +327,9 @@ def _action_hw_check(params: dict[str, Any], cfg: dict[str, Any]) -> dict[str, A
             ["journalctl", "--no-pager", "-o", "short-iso", "-n", "20", "-u", "phoenix-telemetry.service"],
             timeout=15,
             accept_codes=(0,),
+            merge_stderr=True,
         )
-        output, truncated = _truncate_text(proc.stdout)
+        output, truncated = _truncate_text(proc.stdout or "", tail=True)
         return {"output": output, "truncated": truncated}
 
     if check == "usb":
@@ -381,8 +402,8 @@ def _action_switch_controllers(params: dict[str, Any], cfg: dict[str, Any]) -> d
     sudo_bin = cfg.get("sudo_bin") or "/run/wrappers/bin/sudo"
     if not helper:
         raise DispatchError("Switch controller helper not configured")
-    proc = _run_cmd([sudo_bin, "-n", "-u", "nintendo-switch", helper, *cleaned], timeout=30)
-    output, truncated = _truncate_text(proc.stdout)
+    proc = _run_cmd([sudo_bin, "-n", "-u", "nintendo-switch", helper, *cleaned], timeout=30, merge_stderr=True)
+    output, truncated = _truncate_text(proc.stdout or "", tail=True)
     return {"players": cleaned, "output": output.strip(), "truncated": truncated}
 
 
@@ -393,8 +414,8 @@ def _action_switch_update_metadata(cfg: dict[str, Any]) -> dict[str, Any]:
     sudo_bin = cfg.get("sudo_bin") or "/run/wrappers/bin/sudo"
     if not helper:
         raise DispatchError("Switch metadata helper not configured")
-    proc = _run_cmd([sudo_bin, "-n", helper], timeout=240)
-    output, truncated = _truncate_text(proc.stdout)
+    proc = _run_cmd([sudo_bin, "-n", helper], timeout=240, merge_stderr=True)
+    output, truncated = _truncate_text(proc.stdout or "", tail=True)
     return {"output": output.strip(), "truncated": truncated}
 
 
