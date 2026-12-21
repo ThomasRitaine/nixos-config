@@ -19,6 +19,7 @@ let
 
   cinemistouMediaInner = pkgs.writeShellScriptBin "cinemistou-media-inner" ''
     export PATH="${runtimePath}"
+    cd /home/app-manager || exit 1
     exec ${pkgs.bash}/bin/bash ${./cinemistou-media.sh} "$@"
   '';
 
