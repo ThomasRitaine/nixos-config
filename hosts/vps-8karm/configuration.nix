@@ -54,10 +54,7 @@
   boot.loader.systemd-boot.enable = true;
   boot.loader.efi.canTouchEfiVariables = false;
 
-  swapDevices = [{
-    device = "/swapfile";
-    size = 8192;
-  }];
+  boot.kernel.sysctl."vm.swappiness" = 10;
 
   networking.hostName = "vps-8karm";
 }
