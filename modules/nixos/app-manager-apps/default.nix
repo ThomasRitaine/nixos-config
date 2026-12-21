@@ -30,7 +30,7 @@ let
   appManagerApps = pkgs.writeShellScriptBin "app-manager-apps" ''
     export PATH="${lib.makeBinPath [ pkgs.coreutils pkgs.gnutar ]}:$PATH"
     export APPS_INNER="${appManagerAppsInner}/bin/app-manager-apps-inner"
-    if [[ "$(${pkgs.coreutils}/bin/id -u)" -eq 1000 ]]; then
+    if [[ "$(${pkgs.coreutils}/bin/id -un)" == "app-manager" ]]; then
       export APPS_SUDO=""
     else
       export APPS_SUDO="/run/wrappers/bin/sudo"

@@ -177,6 +177,50 @@ cmd_compose() {
   [[ -n "$sub" && "$COMPOSE_ALLOWED" == *" $sub "* ]] \
     || die "compose subcommand must be one of:$COMPOSE_ALLOWED(got: '${sub}')"
   shift 2
+
+  # Reject compose project/file/env overrides so calls stay confined to the managed app.
+  local skip_next=0 arg
+  for arg in "$@"; do
+    if (( skip_next == 1 )); then
+      skip_next=0
+      continue
+    fi
+    if [[ "$arg" == "--" ]]; then
+      break
+    fi
+    if [[ "$sub" == "exec" && "$arg" != -* ]]; then
+      break
+    fi
+    case "$arg" in
+      --file|--file=*|--env-file|--env-file=*|--project-directory|--project-directory=*|--project-name|--project-name=*)
+        die "Refusing override flag in compose: $arg"
+        ;;
+      -e|--env|-u|--user|-w|--workdir|--index)
+        if [[ "$sub" == "exec" ]]; then
+          skip_next=1
+        fi
+        ;;
+      -e?*|-u?*|-w?*)
+        if [[ "$sub" != "exec" ]]; then
+          if [[ "$arg" == *p* ]]; then
+            die "Refusing override flag in compose: $arg"
+          fi
+          if [[ "$sub" != "logs" && "$arg" == *f* ]]; then
+            die "Refusing override flag in compose: $arg"
+          fi
+        fi
+        ;;
+      -[!-]*)
+        if [[ "$arg" == *p* ]]; then
+          die "Refusing override flag in compose: $arg"
+        fi
+        if [[ "$sub" != "logs" && "$arg" == *f* ]]; then
+          die "Refusing override flag in compose: $arg"
+        fi
+        ;;
+    esac
+  done
+
   local dir
   dir="$(app_dir "$app")"
   cd -- "$dir"
