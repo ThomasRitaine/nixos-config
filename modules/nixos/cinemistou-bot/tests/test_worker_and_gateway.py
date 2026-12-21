@@ -795,6 +795,7 @@ class TestWorkerAndHRInvariant(unittest.TestCase):
                 qbt.find_torrent_by_tag.side_effect = lambda tag: (
                     {
                         "hash": "hashold",
+                        "category": "cinemistou-bot",
                         "progress": 0.0,
                         "downloaded": 0,
                         "num_seeds": 0,
@@ -944,7 +945,7 @@ class TestWorkerAndHRInvariant(unittest.TestCase):
             qbt.ensure_category = mock.Mock()
             with mock.patch("clients.subprocess.run") as run_mock:
                 run_mock.return_value = subprocess.CompletedProcess(
-                    ["curl"], 0, stdout=b"Fails.", stderr=b""
+                    ["curl"], 0, stdout=b"Fails.\n200", stderr=b""
                 )
                 with self.assertRaises(RuntimeError) as ctx:
                     qbt.add_torrent(magnet_url="magnet:?xt=urn:btih:abc", tag="req-7")
@@ -1308,6 +1309,167 @@ class TestWorkerAndHRInvariant(unittest.TestCase):
                 qbt.add_torrent.assert_called_once()
             finally:
                 db.close()
+
+    def test_qbt_409_duplicate_reuses_existing_completed_torrent_and_protects_non_bot_stall(self) -> None:
+        from clients import QBittorrentClient, TorrentAlreadyExistsError
+        from reqd import ReqService
+
+        # 1. QBittorrentClient.add_torrent raises TorrentAlreadyExistsError on HTTP 409.
+        qbt_real = QBittorrentClient()
+        with mock.patch.object(qbt_real, "ensure_category"), mock.patch.object(
+            qbt_real, "_docker_curl_status", return_value=(409, b"Conflict")
+        ):
+            with self.assertRaises(TorrentAlreadyExistsError):
+                qbt_real.add_torrent(magnet_url="magnet:?xt=urn:btih:" + ("a" * 40), tag="req-99")
+
+        # 2. ReqService._enqueue_candidate reuses existing torrent hash on 409.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = StateDB(root / "state.db")
+            try:
+                db.add_user("+33611112222", "Thomas", "wa")
+                existing_hash = "3cc2443d054a6ebc7dd7c1f79cbfb581aae4cfd2"
+                req = db.create_request(
+                    requester_id="+33611112222",
+                    media_type="series",
+                    external_id=79349,
+                    arr_id=41,
+                    title="Dexter",
+                    year=2006,
+                    original_lang="eng",
+                    requested_lang="french",
+                    season_number=2,
+                    status="downloading",
+                    candidate={
+                        "size_gb": 19.0,
+                        "episode_count": 12,
+                        "audio_class": "multi_vff",
+                        "_grab": {"download_url": "", "magnet_url": f"magnet:?xt=urn:btih:{existing_hash}", "info_hash": ""},
+                        "_target": {"episode_number": 5, "replace_existing": True},
+                    },
+                )
+                svc = ReqService(db=db, jfa=mock.Mock(), mailer=mock.Mock(), ntfy=mock.Mock())
+                svc.qbt = mock.Mock()
+                svc.qbt.add_torrent.side_effect = TorrentAlreadyExistsError("409")
+                svc.qbt.find_torrent_by_hash.return_value = {"hash": existing_hash, "category": "tv-sonarr"}
+                svc._enqueue_candidate(int(req["id"]), req["candidate"])
+                self.assertEqual(db.get_request(int(req["id"]))["torrent_hash"], existing_hash)
+
+                # 3. MediaWorker ingests from /downloads/completed with --src-root completed
+                #    and NEVER deletes a stalled non-cinemistou-bot torrent.
+                comp_dir = root / "completed"
+                pack_dir = comp_dir / "Dexter.S02.MULTI.1080p.WEB.H265-TyHD"
+                bot_dir = comp_dir / "cinemistou-bot"
+                pack_dir.mkdir(parents=True)
+                bot_dir.mkdir(parents=True)
+                (pack_dir / "Dexter.S02E05.mkv").write_bytes(b"0" * (16 * 1024 * 1024))
+                s3 = root / "media-s3"
+                (s3 / "series" / "Dexter" / "Season 2").mkdir(parents=True)
+                captured_cmds: list[list[str]] = []
+
+                qbt_w = mock.Mock()
+                qbt_w.find_torrent_by_tag.return_value = None
+                qbt_w.list_bot_torrents.return_value = []
+                qbt_w.find_torrent_by_hash.return_value = {
+                    "hash": existing_hash,
+                    "category": "tv-sonarr",
+                    "name": "Dexter.S02.MULTI.1080p.WEB.H265-TyHD",
+                    "content_path": "/downloads/completed/Dexter.S02.MULTI.1080p.WEB.H265-TyHD",
+                    "progress": 1.0,
+                    "downloaded": 1000,
+                    "amount_left": 0,
+                    "num_seeds": 0,
+                    "num_complete": 0,
+                }
+                sonarr = mock.Mock()
+                sonarr.get_series.return_value = {"path": "/media/series/Dexter"}
+                sonarr.rescan_series.return_value = {}
+                worker = MediaWorker(
+                    db=db,
+                    qbt=qbt_w,
+                    sonarr=sonarr,
+                    bazarr=mock.Mock(),
+                    jellyfin=mock.Mock(is_configured=mock.Mock(return_value=False)),
+                    ntfy=mock.Mock(),
+                    downloads_bot=bot_dir,
+                    downloads_completed=comp_dir,
+                    media_s3=s3,
+                    fah_marker=root / ".fah-paused",
+                    probe_fn=lambda _p: {"audio_langs": {"eng", "fra"}, "track_count": 2, "needs_transcode": False},
+                    ingest_runner=lambda cmd: (captured_cmds.append(cmd) or (0, "ok")),
+                    now_fn=lambda: int(req["updated_at"]) + 10_000,
+                )
+                worker.process_once()
+                self.assertEqual(len(captured_cmds), 1)
+                cmd = captured_cmds[0]
+                self.assertIn("--src-root", cmd)
+                self.assertEqual(cmd[cmd.index("--src-root") + 1], "completed")
+                self.assertEqual(cmd[cmd.index("--src") + 1], "Dexter.S02.MULTI.1080p.WEB.H265-TyHD")
+
+                # Stalled external torrent must NEVER be deleted, and transitions cleanly to failed/retry.
+                req_stalled = db.create_request(
+                    requester_id="+33611112222",
+                    media_type="series",
+                    external_id=79349,
+                    arr_id=41,
+                    title="Dexter",
+                    year=2006,
+                    original_lang="eng",
+                    requested_lang="french",
+                    season_number=4,
+                    status="downloading",
+                    torrent_hash="b" * 40,
+                    candidate={"size_gb": 1.0, "episode_count": 1, "audio_class": "multi_vff", "_target": {"episode_number": 1}},
+                )
+                qbt_w.find_torrent_by_hash.return_value = {
+                    "hash": "b" * 40,
+                    "category": "tv-sonarr",
+                    "name": "Dexter.S04.mkv",
+                    "content_path": "/downloads/completed/Dexter.S04.mkv",
+                    "progress": 0.0,
+                    "downloaded": 0,
+                    "amount_left": 1000,
+                    "num_seeds": 0,
+                    "num_complete": 0,
+                }
+                sonarr.get_series.return_value = {"seriesType": "standard", "runtime": 53, "seasons": []}
+                sonarr.get_episodes.return_value = [{"id": 9999, "episodeNumber": 1}]
+                sonarr.get_releases.return_value = []
+                worker.process_once()
+                qbt_w.delete_dead_zero_byte_torrent.assert_not_called()
+                self.assertEqual(db.get_request(int(req_stalled["id"]))["status"], "failed")
+            finally:
+                db.close()
+
+        # 4. Containment & curl status parsing regression checks.
+        from worker import extract_completed_relpath
+
+        for bad in (
+            {"content_path": "/downloads/completed/cinemistou-bot", "name": ""},
+            {"content_path": "/downloads/completed/.", "name": ""},
+            {"content_path": "/downloads/completed/cinemistou-bot/.", "name": ""},
+            {"content_path": "/downloads/completed", "name": "."},
+            {"content_path": "/downloads/completed/Show/file.mkv\n--dry-run", "name": ""},
+            {"content_path": "/downloads/completed/cinemistou-bot/../escape", "name": ""},
+        ):
+            with self.assertRaises(ValueError, msg=str(bad)):
+                extract_completed_relpath(bad)
+        self.assertEqual(
+            extract_completed_relpath({"content_path": "/downloads/completed/cinemistou-bot-other/file.mkv", "name": ""}),
+            ("completed", "cinemistou-bot-other/file.mkv"),
+        )
+
+        # HTTP 302 rejected, \n409 raises TorrentAlreadyExistsError, whitespace find_torrent_by_hash returns None.
+        with mock.patch("clients.subprocess.run") as run_mock, mock.patch.object(qbt_real, "ensure_category"):
+            run_mock.return_value = subprocess.CompletedProcess(["curl"], 0, stdout=b"Moved\n302", stderr=b"")
+            with self.assertRaises(RuntimeError):
+                qbt_real.add_torrent(magnet_url="magnet:?xt=urn:btih:" + ("c" * 40), tag="req-1")
+            run_mock.return_value = subprocess.CompletedProcess(["curl"], 0, stdout=b"Conflict\r\n\n409", stderr=b"")
+            with self.assertRaises(TorrentAlreadyExistsError):
+                qbt_real.add_torrent(magnet_url="magnet:?xt=urn:btih:" + ("c" * 40), tag="req-1")
+            run_mock.return_value = subprocess.CompletedProcess(["curl"], 0, stdout=b"   \n", stderr=b"")
+            self.assertIsNone(qbt_real.find_torrent_by_hash("A" * 40))
+            self.assertIsNone(qbt_real.find_torrent_by_hash("not-a-hash"))
 
 
 if __name__ == "__main__":

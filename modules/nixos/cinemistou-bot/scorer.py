@@ -37,8 +37,8 @@ _RE_WEBRIP = _tok(r"WEBRip")
 _RE_HDTV = _tok(r"HDTV")
 _RE_BLURAY = _tok(r"Blu-?Ray|BDRip|BRRip")
 
-_RE_HEVC = _tok(r"x265|H\.?265|HEVC")
-_RE_H264 = _tok(r"x264|H\.?264|AVC")
+_RE_HEVC = _tok(r"x265|H[.\s-]?265|HEVC")
+_RE_H264 = _tok(r"x264|H[.\s-]?264|AVC")
 _RE_AV1 = _tok(r"AV1")
 _RE_LEGACY_CODEC = _tok(r"VC-?1|MPEG-?2")
 

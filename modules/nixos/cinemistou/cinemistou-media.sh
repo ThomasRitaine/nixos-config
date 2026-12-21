@@ -5,6 +5,7 @@ BASE="/home/app-manager/applications/cinemistou"
 UPLOADER="$BASE/media-uploader"
 S3="$BASE/media-s3"
 DOWNLOADS_BOT="$BASE/qbittorrent-downloads/completed/cinemistou-bot"
+DOWNLOADS_COMPLETED="$BASE/qbittorrent-downloads/completed"
 LOG="$BASE/cinemistou-media.log"
 INGEST_EXTRACT_DIR=""
 INGEST_MANIFEST_FILE=""
@@ -49,10 +50,10 @@ Commands:
              [--tonemap sdr|keep] [--audio-channels 2|keep] [--preset fast|medium|slow]
              [--crf 18-28] [--cpus 1-8] [--test]
   ingest <movies|series> --src <rel> --dest <rel> --langs <iso3-csv> [options]
-    Read-only ingest from qbittorrent-downloads/completed/cinemistou-bot into media-s3.
-    Options: [--container auto|mp4|mkv] [--max-height 1080] [--tonemap sdr|keep]
-             [--mode auto|remux|transcode] [--audio-channels 2|keep] [--season N]
-             [--episodes 5,7,11] [--replace-episode-matches] [--cpus 1-8]
+    Read-only ingest from qbittorrent-downloads/completed[/cinemistou-bot] into media-s3.
+    Options: [--src-root bot|completed] [--container auto|mp4|mkv] [--max-height 1080]
+             [--tonemap sdr|keep] [--mode auto|remux|transcode] [--audio-channels 2|keep]
+             [--season N] [--episodes 5,7,11] [--replace-episode-matches] [--cpus 1-8]
              [--preset fast|medium|slow] [--crf 18-28] [--bwlimit 100-2500] [--dry-run]
 EOF
 }
@@ -908,12 +909,20 @@ cmd_ingest() {
   shift || die "Usage: cinemistou-media ingest <movies|series> --src <rel> --dest <rel> --langs <iso3-csv> [options]"
   validate_category "$category"
 
-  local src_rel="" dest_rel="" langs_csv="" max_height=1080 tonemap="sdr" mode="auto"
+  local src_root_opt="bot" src_rel="" dest_rel="" langs_csv="" max_height=1080 tonemap="sdr" mode="auto"
   local container_opt="auto" target_season="" episodes_csv="" replace_episode_matches=0
   local audio_channels="2" cpus=8 preset="medium" crf=22 bwlimit=1800 dry_run=0
 
   while (( $# > 0 )); do
     case "$1" in
+      --src-root)
+        shift
+        src_root_opt="${1:-}"
+        case "$src_root_opt" in
+          bot|completed) ;;
+          *) die "--src-root must be 'bot' or 'completed', got: $src_root_opt" ;;
+        esac
+        ;;
       --src)
         shift
         src_rel="${1:-}"
@@ -1031,17 +1040,25 @@ cmd_ingest() {
     require_s3_mounted
   fi
 
+  local src_root_dir="$DOWNLOADS_BOT"
+  if [[ "$src_root_opt" == "completed" ]]; then
+    src_root_dir="$DOWNLOADS_COMPLETED"
+  fi
   local src_path stage_dir dest_s3
-  src_path="$(resolve_under "$DOWNLOADS_BOT" "$src_rel")"
+  src_path="$(resolve_under "$src_root_dir" "$src_rel")"
   stage_dir="$(resolve_under "$UPLOADER" "$dest_rel")"
   dest_s3="$(resolve_under "$S3/$category" "$dest_rel")"
-  [[ -e "$src_path" ]] || die "Source path not found under $DOWNLOADS_BOT: $src_rel"
+  [[ "$src_path" != "$src_root_dir" ]] || die "Source path must name an entry inside $src_root_dir, got: $src_rel"
+  if [[ "$src_root_opt" == "completed" && "$src_path" == "$DOWNLOADS_BOT" ]]; then
+    die "Use --src-root bot for entries inside $DOWNLOADS_BOT"
+  fi
+  [[ -e "$src_path" ]] || die "Source path not found under $src_root_dir: $src_rel"
 
   local req_langs_json default_und_lang
   req_langs_json="$(langs_csv_to_json "$langs_csv")"
   default_und_lang="$(printf '%s' "$req_langs_json" | jq -r '.[0] // "eng"')"
 
-  # Read-only discovery: NEVER modify, move, or delete files under $DOWNLOADS_BOT.
+  # Read-only discovery: NEVER modify, move, or delete files under $src_root_dir.
   local scan_root="$src_path"
   INGEST_EXTRACT_DIR=""
   INGEST_MANIFEST_FILE=""

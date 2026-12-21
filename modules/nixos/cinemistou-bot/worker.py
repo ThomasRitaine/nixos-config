@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from clients import (
+    BOT_QBT_CATEGORY,
     BazarrClient,
     DockerResolver,
     FoldingAtHomeController,
@@ -32,14 +33,17 @@ from clients import (
     RadarrClient,
     SecretLoader,
     SonarrClient,
+    TorrentAlreadyExistsError,
 )
 from db import StateDB
 from scorer import normalize_lang, sanitize_title, score_releases
 
-HOST_DOWNLOADS_BOT = Path(
-    "/home/app-manager/applications/cinemistou/qbittorrent-downloads/completed/cinemistou-bot"
+HOST_DOWNLOADS_COMPLETED = Path(
+    "/home/app-manager/applications/cinemistou/qbittorrent-downloads/completed"
 )
+HOST_DOWNLOADS_BOT = HOST_DOWNLOADS_COMPLETED / "cinemistou-bot"
 HOST_MEDIA_S3 = Path("/home/app-manager/applications/cinemistou/media-s3")
+CONTAINER_DOWNLOADS_COMPLETED = "/downloads/completed"
 CONTAINER_DOWNLOADS_BOT = "/downloads/completed/cinemistou-bot"
 FAH_MARKER = Path("/home/app-manager/applications/cinemistou/req-bot/.fah-paused")
 DEFAULT_MEDIA_BIN = "/run/current-system/sw/bin/cinemistou-media"
@@ -171,6 +175,42 @@ def extract_bot_relpath(torrent: dict[str, Any]) -> str:
     if not rel or rel.startswith(("/", "-")) or ".." in Path(rel).parts:
         raise ValueError(f"Unsafe torrent relative path: {rel!r}")
     return rel
+
+
+def extract_completed_relpath(torrent: dict[str, Any]) -> tuple[str, str]:
+    """Return ('bot'|'completed', relpath) strictly inside /downloads/completed."""
+    content_path = str(torrent.get("content_path") or "").replace("\\", "/").strip()
+    name = str(torrent.get("name") or "").replace("\\", "/").strip()
+    bot_root = CONTAINER_DOWNLOADS_BOT.rstrip("/")
+    comp_root = CONTAINER_DOWNLOADS_COMPLETED.rstrip("/")
+    if content_path.startswith(bot_root + "/"):
+        root_kind, rel = "bot", content_path[len(bot_root) + 1 :].strip("/")
+    elif content_path == bot_root:
+        if not name:
+            raise ValueError(f"Torrent content_path points at bot root without name: {content_path!r}")
+        root_kind, rel = "bot", name.strip("/")
+    elif not content_path and name:
+        root_kind, rel = "bot", name.strip("/")
+    elif content_path.startswith(comp_root + "/"):
+        root_kind, rel = "completed", content_path[len(comp_root) + 1 :].strip("/")
+    elif content_path == comp_root:
+        if not name:
+            raise ValueError(f"Torrent content_path points at completed root without name: {content_path!r}")
+        root_kind, rel = "completed", name.strip("/")
+    else:
+        raise ValueError(f"Torrent content_path escapes completed root: {content_path!r}")
+
+    parts = Path(rel).parts
+    if (
+        not rel
+        or not parts
+        or rel == "."
+        or rel.startswith(("/", "-"))
+        or ".." in parts
+        or any(ch in rel for ch in ("\x00", "\n", "\r"))
+    ):
+        raise ValueError(f"Unsafe torrent relative path: {rel!r}")
+    return root_kind, rel
 
 
 def format_elapsed(seconds: int) -> str:
@@ -306,6 +346,7 @@ class MediaWorker:
         ntfy: NtfyClient | None = None,
         fah: FoldingAtHomeController | None = None,
         downloads_bot: Path = HOST_DOWNLOADS_BOT,
+        downloads_completed: Path | None = None,
         media_s3: Path = HOST_MEDIA_S3,
         fah_marker: Path = FAH_MARKER,
         media_bin: str | None = None,
@@ -326,6 +367,15 @@ class MediaWorker:
         self.ntfy = ntfy or NtfyClient(self.resolver, self.secrets)
         self.fah = fah or FoldingAtHomeController()
         self.downloads_bot = downloads_bot
+        self.downloads_completed = (
+            downloads_completed
+            if downloads_completed is not None
+            else (
+                HOST_DOWNLOADS_COMPLETED
+                if downloads_bot == HOST_DOWNLOADS_BOT
+                else downloads_bot.parent
+            )
+        )
         self.media_s3 = media_s3
         self.fah_marker = fah_marker
         self.media_bin = media_bin or os.environ.get("CINEMISTOU_MEDIA_BIN", DEFAULT_MEDIA_BIN)
@@ -366,6 +416,9 @@ class MediaWorker:
             for item in self.qbt.list_bot_torrents():
                 if str(item.get("hash") or "").lower() == saved_hash:
                     return item
+            existing = self.qbt.find_torrent_by_hash(saved_hash)
+            if existing and str(existing.get("hash") or "").lower() not in tried:
+                return existing
         return None
 
     def _fail_request(self, req: dict[str, Any], *, reason: str, alert_title: str) -> None:
@@ -579,11 +632,28 @@ class MediaWorker:
                         if redir_magnet:
                             magnet = redir_magnet
                     next_tag = _attempt_tag(req_id, retries + 1)
-                    self.qbt.add_torrent(
-                        torrent_bytes=tbytes,
-                        magnet_url=magnet,
-                        tag=next_tag,
-                    )
+                    try:
+                        self.qbt.add_torrent(
+                            torrent_bytes=tbytes,
+                            magnet_url=magnet,
+                            tag=next_tag,
+                        )
+                    except TorrentAlreadyExistsError:
+                        lookup_hash = nh
+                        if not lookup_hash and magnet:
+                            m_btih = re.search(r"xt=urn:btih:([0-9a-fA-F]{40})(?![0-9a-fA-F])", magnet)
+                            if m_btih:
+                                lookup_hash = m_btih.group(1).lower()
+                            else:
+                                m_btmh = re.search(r"xt=urn:btmh:1220([0-9a-fA-F]{64})(?![0-9a-fA-F])", magnet)
+                                if m_btmh:
+                                    lookup_hash = m_btmh.group(1).lower()
+                        existing = self.qbt.find_torrent_by_hash(lookup_hash) if lookup_hash else None
+                        if not existing:
+                            continue
+                        nh = str(existing.get("hash") or lookup_hash).lower()
+                        if nh in tried_hashes:
+                            continue
                     # Record only previously failed attempts; the active retry hash/guid
                     # are stored on req["torrent_hash"] and next_cand["_grab"]["guid"].
                     next_cand["_tried_hashes"] = sorted(tried_hashes)
@@ -613,15 +683,16 @@ class MediaWorker:
         self.db.update_request(req_id, status="processing", torrent_hash=t_hash or None)
 
         try:
-            relpath = extract_bot_relpath(torrent)
+            src_root_kind, relpath = extract_completed_relpath(torrent)
         except ValueError as exc:
             self._fail_request(req, reason=str(exc), alert_title="Cinemistou Unsafe Path")
             return
 
-        src_path = (self.downloads_bot / relpath).resolve()
-        root_resolved = self.downloads_bot.resolve()
-        if src_path != root_resolved and root_resolved not in src_path.parents:
-            self._fail_request(req, reason="Source path escaped bot directory", alert_title="Cinemistou Unsafe Path")
+        base_dir = self.downloads_bot if src_root_kind == "bot" else self.downloads_completed
+        src_path = (base_dir / relpath).resolve()
+        root_resolved = base_dir.resolve()
+        if root_resolved not in src_path.parents:
+            self._fail_request(req, reason="Source path escaped downloads directory", alert_title="Cinemistou Unsafe Path")
             return
         if not src_path.exists():
             self._fail_request(req, reason=f"Source path missing: {relpath}", alert_title="Cinemistou Missing File")
@@ -677,6 +748,10 @@ class MediaWorker:
             self.media_bin,
             "ingest",
             category,
+        ]
+        if src_root_kind != "bot":
+            cmd.extend(["--src-root", src_root_kind])
+        cmd.extend([
             "--src",
             relpath,
             "--dest",
@@ -697,7 +772,7 @@ class MediaWorker:
             "medium",
             "--crf",
             "22",
-        ]
+        ])
         target = cand.get("_target") or {}
         if target.get("episode_number") is not None:
             if req.get("season_number") is not None:
@@ -836,6 +911,15 @@ class MediaWorker:
                 and num_complete <= 0
                 and (now - int(req.get("updated_at") or now)) >= STALLED_TIMEOUT_SEC
             ):
+                if str(torrent.get("category") or "") != BOT_QBT_CATEGORY:
+                    self.db.audit(
+                        "worker",
+                        "stalled_external_torrent",
+                        {"request_id": req_id, "hash": t_hash, "category": str(torrent.get("category") or "")},
+                    )
+                    self._retry_or_fail(req, reason="stalled_zero_seeders_external")
+                    handled += 1
+                    continue
                 try:
                     self.qbt.delete_dead_zero_byte_torrent(t_hash)
                     self.db.audit("worker", "deleted_stalled_zero_byte", {"request_id": req_id, "hash": t_hash})

@@ -444,6 +444,25 @@ class TestScorer(unittest.TestCase):
         self.assertTrue(res2["candidates"][0]["season_pack_for_episode"])
         self.assertTrue(res2["tier_used"].endswith("_pack_fallback"))
 
+    def test_spaced_h264_and_h265_codec_detection(self) -> None:
+        r_264 = _rel("Show.S20E03.1080p.WEB-DL.H 264-NTb", size_gb=1.8, seeders=20, indexer_id=4)
+        r_265 = _rel("Show.S20E03.1080p.WEB-DL.H 265-NTb", size_gb=1.2, seeders=20, indexer_id=4)
+        res = score_releases(
+            [r_264, r_265],
+            media_type="series",
+            original_lang="eng",
+            requested_lang="original",
+            runtime_min=43,
+            season_episode_count=10,
+            indexer_map=INDEXERS,
+            expected_series_id=13,
+            expected_season=20,
+            expected_episode=3,
+        )
+        codecs = {c["title_clean"]: c["codec"] for c in res["candidates"]}
+        self.assertEqual(codecs[r_264["title"]], "h264")
+        self.assertEqual(codecs[r_265["title"]], "hevc")
+
 
 if __name__ == "__main__":
     unittest.main()

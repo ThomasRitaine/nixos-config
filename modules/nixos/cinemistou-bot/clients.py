@@ -875,8 +875,14 @@ class JellyfinClient:
         self._request("/Library/Refresh", method="POST", timeout=15.0)
 
 
+class TorrentAlreadyExistsError(RuntimeError):
+    """Raised when qBittorrent reports a torrent infohash is already present (HTTP 409)."""
+
+
 class QBittorrentClient:
     """Scoped qBittorrent WebAPI wrapper executing strictly against category='cinemistou-bot'."""
+
+    _HASH_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
 
     def __init__(self, container: str = "qbittorrent") -> None:
         self.container = container
@@ -888,6 +894,24 @@ class QBittorrentClient:
             err = proc.stderr.decode("utf-8", errors="replace").strip()
             raise RuntimeError(f"qBittorrent API failed (exit {proc.returncode}): {err}")
         return proc.stdout
+
+    def _docker_curl_status(
+        self, args: list[str], *, stdin_bytes: bytes | None = None, timeout: float = 30.0
+    ) -> tuple[int, bytes]:
+        cmd = ["docker", "exec", "-i", self.container, "curl", "-sS", "-w", "\n%{http_code}", *args]
+        proc = subprocess.run(cmd, input=stdin_bytes, capture_output=True, timeout=timeout, check=False)
+        if proc.returncode != 0:
+            err = proc.stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"qBittorrent API failed (exit {proc.returncode}): {err}")
+        raw = proc.stdout
+        if b"\n" not in raw:
+            raise RuntimeError("qBittorrent API returned malformed response without HTTP status")
+        body, status_bytes = raw.rsplit(b"\n", 1)
+        try:
+            status = int(status_bytes.decode("ascii").strip())
+        except ValueError as exc:
+            raise RuntimeError(f"qBittorrent API returned invalid HTTP status: {status_bytes!r}") from exc
+        return status, body
 
     def ensure_category(self, category: str = BOT_QBT_CATEGORY, savepath: str = BOT_QBT_SAVEPATH) -> None:
         raw = self._docker_curl(["http://127.0.0.1:8080/api/v2/torrents/categories"])
@@ -946,11 +970,15 @@ class QBittorrentClient:
         ]
         if torrent_bytes:
             args.extend(["-F", "torrents=@-;filename=request.torrent", "http://127.0.0.1:8080/api/v2/torrents/add"])
-            out = self._docker_curl(args, stdin_bytes=torrent_bytes)
+            status, out = self._docker_curl_status(args, stdin_bytes=torrent_bytes)
         else:
             args.extend(["--form-string", f"urls={magnet_url}", "http://127.0.0.1:8080/api/v2/torrents/add"])
-            out = self._docker_curl(args)
+            status, out = self._docker_curl_status(args)
         body = out.decode("utf-8", errors="replace").strip()
+        if status == 409:
+            raise TorrentAlreadyExistsError("Torrent already exists in qBittorrent (HTTP 409)")
+        if status >= 400 or not (200 <= status < 300):
+            raise RuntimeError(f"qBittorrent API HTTP {status}: {body}")
         if body == "Fails.":
             raise RuntimeError("qBittorrent rejected torrent (Fails. — invalid or already exists)")
         if body.startswith("{"):
@@ -960,6 +988,15 @@ class QBittorrentClient:
                     raise RuntimeError(f"qBittorrent rejected torrent ({body})")
             except json.JSONDecodeError:
                 pass
+
+    def find_torrent_by_hash(self, info_hash: str) -> dict[str, Any] | None:
+        want = str(info_hash or "").strip().lower()
+        if not self._HASH_RE.match(want):
+            return None
+        q = urllib.parse.urlencode({"hashes": want})
+        raw = self._docker_curl([f"http://127.0.0.1:8080/api/v2/torrents/info?{q}"])
+        items = json.loads(raw.decode("utf-8").strip() or "[]")
+        return items[0] if isinstance(items, list) and items else None
 
     def list_bot_torrents(self) -> list[dict[str, Any]]:
         q = urllib.parse.urlencode({"category": BOT_QBT_CATEGORY})

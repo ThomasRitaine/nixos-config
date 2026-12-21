@@ -32,6 +32,7 @@ from clients import (
     SecretLoader,
     SmtpOtpSender,
     SonarrClient,
+    TorrentAlreadyExistsError,
 )
 from db import StateDB, normalize_phone_id, sha256_hex
 from scorer import (
@@ -866,11 +867,38 @@ class ReqService:
             torrent_bytes, redirected_magnet = self.prowlarr.fetch_torrent_or_magnet(dl_url)
             if redirected_magnet:
                 magnet_url = redirected_magnet
-        self.qbt.add_torrent(
-            torrent_bytes=torrent_bytes,
-            magnet_url=magnet_url,
-            tag=f"req-{req_id}",
-        )
+        try:
+            self.qbt.add_torrent(
+                torrent_bytes=torrent_bytes,
+                magnet_url=magnet_url,
+                tag=f"req-{req_id}",
+            )
+        except TorrentAlreadyExistsError:
+            info_hash = str(grab.get("info_hash") or "").strip().lower()
+            if not info_hash and magnet_url:
+                m_btih = re.search(r"xt=urn:btih:([0-9a-fA-F]{40})(?![0-9a-fA-F])", magnet_url)
+                if m_btih:
+                    info_hash = m_btih.group(1).lower()
+                else:
+                    m_btmh = re.search(r"xt=urn:btmh:1220([0-9a-fA-F]{64})(?![0-9a-fA-F])", magnet_url)
+                    if m_btmh:
+                        info_hash = m_btmh.group(1).lower()
+            existing = self.qbt.find_torrent_by_hash(info_hash) if info_hash else None
+            if not existing:
+                raise TorrentAlreadyExistsError(
+                    f"Torrent already exists in qBittorrent (HTTP 409), could not locate hash={info_hash or 'unknown'}"
+                )
+            resolved_hash = str(existing.get("hash") or info_hash).lower()
+            self.db.update_request(req_id, torrent_hash=resolved_hash)
+            self.db.audit(
+                "reqd",
+                "reused_existing_torrent",
+                {
+                    "request_id": req_id,
+                    "hash": resolved_hash,
+                    "category": str(existing.get("category") or ""),
+                },
+            )
 
     def _grab(self, params: dict[str, Any]) -> dict[str, Any]:
         requester_id = str(params.get("requester_id") or "").strip()
