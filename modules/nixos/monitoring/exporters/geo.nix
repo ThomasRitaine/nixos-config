@@ -3,8 +3,14 @@
   # Enable node_exporter specifically for the textfile collector
   services.prometheus.exporters.node = {
     enable = true;
-    enabledCollectors = [ "textfile" ];
-    extraFlags = [ "--collector.textfile.directory=/var/lib/node_exporter/textfile" ];
+    enabledCollectors = [
+      "textfile"
+      "systemd"
+    ];
+    extraFlags = [
+      "--collector.textfile.directory=/var/lib/node_exporter/textfile"
+      "--collector.systemd.unit-include=.*\\.(service|timer|mount)$"
+    ];
   };
 
   # Create the directory for the textfile collector
@@ -23,15 +29,25 @@
       pkgs.jq
     ];
     script = ''
-      GEO=$(curl -s "http://ip-api.com/json/?fields=lat,lon,city")
+      set -euo pipefail
+      GEO="$(curl -fsS --max-time 10 "http://ip-api.com/json/?fields=status,lat,lon,city")"
 
-      LAT=$(echo $GEO | jq -r .lat)
-      LON=$(echo $GEO | jq -r .lon)
-      CITY=$(echo $GEO | jq -r .city)
+      STATUS="$(printf '%s' "$GEO" | jq -r '.status // empty')"
+      LAT="$(printf '%s' "$GEO" | jq -r '.lat // empty')"
+      LON="$(printf '%s' "$GEO" | jq -r '.lon // empty')"
+      CITY="$(printf '%s' "$GEO" | jq -r '(.city // "") | tostring | gsub("\\\\"; "\\\\") | gsub("\""; "\\\"") | gsub("[\\r\\n]"; " ")')"
       HOSTNAME="${config.networking.hostName}"
 
-      # Format as a Prometheus metric and write to the textfile directory
-      echo "server_location{hostname=\"$HOSTNAME\",city=\"$CITY\",lat=\"$LAT\",lon=\"$LON\"} 1" > /var/lib/node_exporter/textfile/geo.prom.tmp
+      if [[ "$STATUS" != "success" ]] \
+        || [[ ! "$LAT" =~ ^-?[0-9]+(\.[0-9]+)?$ ]] \
+        || [[ ! "$LON" =~ ^-?[0-9]+(\.[0-9]+)?$ ]]; then
+        echo "Invalid GeoIP response; refusing to overwrite geo.prom" >&2
+        exit 1
+      fi
+
+      # Format as a Prometheus metric and write atomically to the textfile directory
+      printf 'server_location{hostname="%s",city="%s",lat="%s",lon="%s"} 1\n' \
+        "$HOSTNAME" "$CITY" "$LAT" "$LON" > /var/lib/node_exporter/textfile/geo.prom.tmp
       mv /var/lib/node_exporter/textfile/geo.prom.tmp /var/lib/node_exporter/textfile/geo.prom
     '';
     serviceConfig = {
