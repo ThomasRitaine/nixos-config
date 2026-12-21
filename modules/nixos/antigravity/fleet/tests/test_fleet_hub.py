@@ -47,7 +47,7 @@ class TestPreToolUseGate(unittest.TestCase):
         )
         self.assertEqual(res_eager, {})
 
-    def test_fleet_ro_allowed_and_do_force_ask_lazy_and_eager(self) -> None:
+    def test_fleet_ro_auto_approved_and_do_force_ask_lazy_and_eager(self) -> None:
         for srv in ("fleet", "fleet-ops_fleet", "fleet_ops_fleet"):
             for ro_tool in pretooluse_gate.FLEET_RO_TOOLS:
                 ro = pretooluse_gate.evaluate_payload(
@@ -89,6 +89,10 @@ class TestPreToolUseGate(unittest.TestCase):
 
         self.assertEqual(
             pretooluse_gate.evaluate_payload({"toolCall": {"name": "mcp_fleet-ops_fleet_fleet_status", "args": {}}}),
+            {"decision": "auto_approve"},
+        )
+        self.assertEqual(
+            pretooluse_gate.evaluate_payload({"toolCall": {"name": "  mcp_fleet-ops_fleet_fleet_status  ", "args": {}}}),
             {"decision": "auto_approve"},
         )
         self.assertEqual(
@@ -181,12 +185,42 @@ class TestPreToolUseGate(unittest.TestCase):
                 "ha_restart",
                 "ha_read_file",
                 "ha_list_files",
+                "ha_config_get_yaml",
                 "ha_future_unknown_tool",
             ):
                 res = pretooluse_gate.evaluate_payload(
                     {"toolCall": {"name": "call_mcp_tool", "args": {"ServerName": srv, "ToolName": admin_tool, "Arguments": {}}}}
                 )
                 self.assertEqual(res["decision"], "force_ask", msg=f"{srv}:{admin_tool}")
+
+            # ha_get_integration: read-only listing/info auto-approves; flow preview/diagnostics require force_ask
+            for safe_int_args in (
+                {},
+                {"entry_id": "abc", "include_flow": None, "include_diagnostics": False},
+            ):
+                res = pretooluse_gate.evaluate_payload(
+                    {
+                        "toolCall": {
+                            "name": "call_mcp_tool",
+                            "args": {"ServerName": srv, "ToolName": "ha_get_integration", "Arguments": safe_int_args},
+                        }
+                    }
+                )
+                self.assertEqual(res, {"decision": "auto_approve"}, msg=f"{srv}:{safe_int_args}")
+            for risky_int_args in (
+                {"entry_id": "abc", "include_flow": "options"},
+                {"entry_id": "abc", "include_flow": "subentry"},
+                {"entry_id": "abc", "include_diagnostics": True},
+            ):
+                res = pretooluse_gate.evaluate_payload(
+                    {
+                        "toolCall": {
+                            "name": "call_mcp_tool",
+                            "args": {"ServerName": srv, "ToolName": "ha_get_integration", "Arguments": risky_int_args},
+                        }
+                    }
+                )
+                self.assertEqual(res["decision"], "force_ask", msg=f"{srv}:{risky_int_args}")
 
         # Eager HA tool call
         self.assertEqual(
@@ -224,6 +258,27 @@ class TestPreToolUseGate(unittest.TestCase):
             parsed = json.loads(proc.stdout)
             self.assertEqual(parsed.get("decision"), "force_ask")
 
+        happy_payload = json.dumps(
+            {
+                "toolCall": {
+                    "name": "call_mcp_tool",
+                    "args": {
+                        "ServerName": "fleet-ops_fleet",
+                        "ToolName": "fleet_docker_logs",
+                        "Arguments": {"host": "phoenix86", "container": "dispatcharr"},
+                    },
+                }
+            }
+        ).encode("utf-8")
+        proc = subprocess.run(
+            [sys.executable, str(HUB_DIR / "pretooluse_gate.py")],
+            input=happy_payload,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(json.loads(proc.stdout), {"decision": "auto_approve"})
+
 
 class TestFleetMcp(unittest.TestCase):
     def test_protocol_lifecycle_and_validation(self) -> None:
@@ -238,16 +293,33 @@ class TestFleetMcp(unittest.TestCase):
         names = {t["name"] for t in tools}
         self.assertIn("fleet_docker_restart", names)
         self.assertIn("fleet_status", names)
+        self.assertTrue(pretooluse_gate.FLEET_RO_TOOLS.isdisjoint(pretooluse_gate.FLEET_DO_TOOLS))
         self.assertEqual(names, pretooluse_gate.FLEET_RO_TOOLS | pretooluse_gate.FLEET_DO_TOOLS)
         for tool in tools:
             ann = tool.get("annotations")
             self.assertIsInstance(ann, dict, msg=f"missing annotations on {tool['name']}")
             if tool["name"] in pretooluse_gate.FLEET_RO_TOOLS:
-                self.assertIs(ann.get("readOnlyHint"), True, msg=tool["name"])
-                self.assertIs(ann.get("destructiveHint"), False, msg=tool["name"])
+                expected = {
+                    "readOnlyHint": True,
+                    "destructiveHint": False,
+                    "idempotentHint": True,
+                    "openWorldHint": False,
+                }
+            elif tool["name"] == "fleet_switch_update_metadata":
+                expected = {
+                    "readOnlyHint": False,
+                    "destructiveHint": True,
+                    "idempotentHint": False,
+                    "openWorldHint": True,
+                }
             else:
-                self.assertIs(ann.get("readOnlyHint"), False, msg=tool["name"])
-                self.assertIs(ann.get("destructiveHint"), True, msg=tool["name"])
+                expected = {
+                    "readOnlyHint": False,
+                    "destructiveHint": True,
+                    "idempotentHint": False,
+                    "openWorldHint": False,
+                }
+            self.assertEqual(ann, expected, msg=tool["name"])
 
         calls = []
 

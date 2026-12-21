@@ -37,7 +37,8 @@ FLEET_DO_TOOLS = frozenset(
 )
 
 # Verified strictly read_only_hints(...) tools from homeassistant-ai/ha-mcp tag v9.5.0.
-# Intentionally omits ha_read_file and ha_list_files so filesystem reads require force_ask.
+# Intentionally omits ha_read_file, ha_list_files, and ha_config_get_yaml so filesystem reads require force_ask.
+# ha_get_integration is handled separately below so include_flow/include_diagnostics require force_ask.
 HA_RO_TOOLS = frozenset(
     {
         "ha_config_get_automation",
@@ -47,7 +48,6 @@ HA_RO_TOOLS = frozenset(
         "ha_config_get_label",
         "ha_config_get_scene",
         "ha_config_get_script",
-        "ha_config_get_yaml",
         "ha_config_list_dashboard_resources",
         "ha_config_list_groups",
         "ha_config_list_helpers",
@@ -60,7 +60,6 @@ HA_RO_TOOLS = frozenset(
         "ha_get_entity",
         "ha_get_hacs_info",
         "ha_get_history",
-        "ha_get_integration",
         "ha_get_logs",
         "ha_get_operation_status",
         "ha_get_overview",
@@ -132,10 +131,11 @@ def _resolve_mcp_target(tool_call: dict[str, Any]) -> tuple[str | None, str | No
             return "ha-phoenix86", tool_name, inner_dict
         return None, None, {}
 
-    name_norm = _norm_ident(name)
+    name_stripped = name.strip()
+    name_norm = _norm_ident(name_stripped)
     for prefix, family in _EAGER_PREFIXES_NORM:
         if name_norm.startswith(prefix):
-            return family, name[len(prefix) :], args_dict
+            return family, name_stripped[len(prefix) :], args_dict
 
     return None, None, {}
 
@@ -175,6 +175,13 @@ def evaluate_payload(payload: object) -> dict[str, Any]:
 
     if family == "ha-phoenix86":
         if tool_name in HA_RO_TOOLS:
+            return {"decision": "auto_approve"}
+        if tool_name == "ha_get_integration":
+            if args.get("include_flow") or args.get("include_diagnostics"):
+                return {
+                    "decision": "force_ask",
+                    "reason": "Home Assistant integration flow preview or diagnostics dump on phoenix86",
+                }
             return {"decision": "auto_approve"}
         if tool_name == "ha_call_service":
             domain_raw = args.get("domain")

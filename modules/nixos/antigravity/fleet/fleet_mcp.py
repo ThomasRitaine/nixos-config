@@ -26,6 +26,10 @@ _MUTATING_ANNOTATIONS: dict[str, bool] = {
     "idempotentHint": False,
     "openWorldHint": False,
 }
+_MUTATING_OPEN_WORLD_ANNOTATIONS: dict[str, bool] = {
+    **_MUTATING_ANNOTATIONS,
+    "openWorldHint": True,
+}
 
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
@@ -181,7 +185,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "fleet_switch_update_metadata",
         "description": "MUTATING: regenerate Pegasus Frontend metadata and fix ROM ownership on phoenix86 (requires user approval).",
-        "annotations": _MUTATING_ANNOTATIONS,
+        "annotations": _MUTATING_OPEN_WORLD_ANNOTATIONS,
         "inputSchema": {
             "type": "object",
             "properties": {
