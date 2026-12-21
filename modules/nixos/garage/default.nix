@@ -8,6 +8,9 @@
   lib,
   ...
 }:
+let
+  domainEscaped = lib.replaceStrings [ "." ] [ "\\." ] domain;
+in
 {
   options.garageAutoCapacity = lib.mkOption {
     type = lib.types.str;
@@ -132,13 +135,13 @@
         http:
           routers:
             garage-s3-api:
-              rule: "Host(`${domain}`) || HostRegexp(`{bucket:.+}.${domain}`)"
+              rule: 'Host(`${domain}`) || HostRegexp(`^.+\.${domainEscaped}$`)'
               entryPoints:
                 - "websecure"
               service: "garage-s3-api"
 
             garage-s3-web:
-              rule: "Host(`web.${domain}`) || HostRegexp(`{bucket:.+}.web.${domain}`)"
+              rule: 'Host(`web.${domain}`) || HostRegexp(`^.+\.web\.${domainEscaped}$`)'
               entryPoints:
                 - "websecure"
               service: "garage-s3-web"
