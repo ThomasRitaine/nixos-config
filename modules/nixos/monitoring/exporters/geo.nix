@@ -10,6 +10,7 @@
     extraFlags = [
       "--collector.textfile.directory=/var/lib/node_exporter/textfile"
       "--collector.systemd.unit-include=.*\\.(service|timer|mount)$"
+      "--collector.systemd.unit-exclude=^(.+\\.(automount|device|scope|slice)|(run-docker-netns-|run-credentials-|var-lib-docker-overlay2-|run-user-|sys-|proc-|dev-).*\\.mount)$"
     ];
   };
 
