@@ -10,6 +10,14 @@
 }:
 let
   domainEscaped = lib.replaceStrings [ "." ] [ "\\." ] domain;
+  garageMigrateOwnership = pkgs.writeShellApplication {
+    name = "garage-migrate-ownership";
+    runtimeInputs = [
+      pkgs.coreutils
+      pkgs.util-linux
+    ];
+    text = builtins.readFile ./migrate-ownership.sh;
+  };
 in
 {
   options.garageAutoCapacity = lib.mkOption {
@@ -90,8 +98,14 @@ in
 
     systemd.services.garage.serviceConfig = {
       DynamicUser = false;
+      User = "garage";
+      Group = "garage";
       Restart = "always";
       RestartSec = "5s";
+      TimeoutStartSec = "15min";
+      ExecStartPre = [
+        "+${garageMigrateOwnership}/bin/garage-migrate-ownership"
+      ];
     };
 
     # Automatically register the node to the cluster

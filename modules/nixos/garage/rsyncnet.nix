@@ -33,7 +33,10 @@ lib.mkIf (config.networking.hostName == "orarm") {
       Type = "simple";
       ExecStart = pkgs.writeShellScript "rclone-mount" ''
         set -eu
+        umask 077
         USER=$(cat ${config.age.secrets.rsyncnet-user.path})
+        GARAGE_UID="$(${pkgs.coreutils}/bin/id -u garage)"
+        GARAGE_GID="$(${pkgs.coreutils}/bin/id -g garage)"
         mkdir -p /mnt/garage-rsyncnet-data /run/rclone
 
         cat <<EOF > /run/rclone/rclone.conf
@@ -51,6 +54,8 @@ lib.mkIf (config.networking.hostName == "orarm") {
           --vfs-cache-max-size=100G \
           --vfs-cache-max-age=48h \
           --allow-other \
+          --uid="$GARAGE_UID" \
+          --gid="$GARAGE_GID" \
           --dir-perms=0700 \
           --file-perms=0600 \
           --no-modtime \
@@ -78,10 +83,10 @@ lib.mkIf (config.networking.hostName == "orarm") {
 
   systemd.services.garage = {
     after = [ "rclone-rsyncnet-garage.service" ];
-    requires = [ "rclone-rsyncnet-garage.service" ];
+    bindsTo = [ "rclone-rsyncnet-garage.service" ];
   };
 
   systemd.tmpfiles.rules = [
-    "d /mnt/garage-rsyncnet-data 0700 root root -"
+    "d /mnt/garage-rsyncnet-data 0700 garage garage -"
   ];
 }
