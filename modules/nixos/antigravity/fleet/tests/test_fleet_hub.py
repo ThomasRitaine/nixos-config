@@ -49,30 +49,33 @@ class TestPreToolUseGate(unittest.TestCase):
 
     def test_fleet_ro_allowed_and_do_force_ask_lazy_and_eager(self) -> None:
         for srv in ("fleet", "fleet-ops_fleet", "fleet_ops_fleet"):
-            ro = pretooluse_gate.evaluate_payload(
-                {
-                    "toolCall": {
-                        "name": "call_mcp_tool",
-                        "args": {"ServerName": srv, "ToolName": "fleet_docker_logs", "Arguments": {"host": "phoenix86"}},
+            for ro_tool in pretooluse_gate.FLEET_RO_TOOLS:
+                ro = pretooluse_gate.evaluate_payload(
+                    {
+                        "toolCall": {
+                            "name": "call_mcp_tool",
+                            "args": {"ServerName": srv, "ToolName": ro_tool, "Arguments": {"host": "phoenix86"}},
+                        }
                     }
-                }
-            )
-            self.assertEqual(ro, {"decision": "allow"})
+                )
+                self.assertEqual(ro, {"decision": "auto_approve"}, msg=f"{srv}:{ro_tool}")
 
-            do = pretooluse_gate.evaluate_payload(
-                {
-                    "toolCall": {
-                        "name": "call_mcp_tool",
-                        "args": {
-                            "ServerName": srv,
-                            "ToolName": "fleet_docker_restart",
-                            "Arguments": {"host": "phoenix86", "container": "dispatcharr"},
-                        },
+            for do_tool in pretooluse_gate.FLEET_DO_TOOLS:
+                do = pretooluse_gate.evaluate_payload(
+                    {
+                        "toolCall": {
+                            "name": "call_mcp_tool",
+                            "args": {
+                                "ServerName": srv,
+                                "ToolName": do_tool,
+                                "Arguments": {"host": "phoenix86", "container": "dispatcharr"},
+                            },
+                        }
                     }
-                }
-            )
-            self.assertEqual(do["decision"], "force_ask")
-            self.assertIn("dispatcharr", do["reason"])
+                )
+                self.assertEqual(do["decision"], "force_ask", msg=f"{srv}:{do_tool}")
+                if do_tool == "fleet_docker_restart":
+                    self.assertIn("dispatcharr", do["reason"])
 
             unk = pretooluse_gate.evaluate_payload(
                 {
@@ -86,7 +89,7 @@ class TestPreToolUseGate(unittest.TestCase):
 
         self.assertEqual(
             pretooluse_gate.evaluate_payload({"toolCall": {"name": "mcp_fleet-ops_fleet_fleet_status", "args": {}}}),
-            {"decision": "allow"},
+            {"decision": "auto_approve"},
         )
         self.assertEqual(
             pretooluse_gate.evaluate_payload(
@@ -103,11 +106,11 @@ class TestPreToolUseGate(unittest.TestCase):
             "fleet_ops_ha_phoenix86",
             "FLEET-OPS_HA-PHOENIX86",
         ):
-            for ro_tool in ("ha_get_state", "ha_get_overview", "ha_search", "ha_get_automation_traces", "ha_get_logs"):
+            for ro_tool in pretooluse_gate.HA_RO_TOOLS:
                 res = pretooluse_gate.evaluate_payload(
                     {"toolCall": {"name": "call_mcp_tool", "args": {"ServerName": srv, "ToolName": ro_tool, "Arguments": {}}}}
                 )
-                self.assertEqual(res, {"decision": "allow"}, msg=f"{srv}:{ro_tool}")
+                self.assertEqual(res, {"decision": "auto_approve"}, msg=f"{srv}:{ro_tool}")
 
             # Reversible light/scene control -> ask
             light = pretooluse_gate.evaluate_payload(
@@ -188,7 +191,7 @@ class TestPreToolUseGate(unittest.TestCase):
         # Eager HA tool call
         self.assertEqual(
             pretooluse_gate.evaluate_payload({"toolCall": {"name": "mcp_fleet-ops_ha-phoenix86_ha_get_state", "args": {}}}),
-            {"decision": "allow"},
+            {"decision": "auto_approve"},
         )
         self.assertEqual(
             pretooluse_gate.evaluate_payload(
@@ -231,9 +234,20 @@ class TestFleetMcp(unittest.TestCase):
         self.assertEqual(fleet_mcp.handle_message({"jsonrpc": "2.0", "id": 2, "method": "ping"})["result"], {})
 
         tlist = fleet_mcp.handle_message({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
-        names = {t["name"] for t in tlist["result"]["tools"]}
+        tools = tlist["result"]["tools"]
+        names = {t["name"] for t in tools}
         self.assertIn("fleet_docker_restart", names)
         self.assertIn("fleet_status", names)
+        self.assertEqual(names, pretooluse_gate.FLEET_RO_TOOLS | pretooluse_gate.FLEET_DO_TOOLS)
+        for tool in tools:
+            ann = tool.get("annotations")
+            self.assertIsInstance(ann, dict, msg=f"missing annotations on {tool['name']}")
+            if tool["name"] in pretooluse_gate.FLEET_RO_TOOLS:
+                self.assertIs(ann.get("readOnlyHint"), True, msg=tool["name"])
+                self.assertIs(ann.get("destructiveHint"), False, msg=tool["name"])
+            else:
+                self.assertIs(ann.get("readOnlyHint"), False, msg=tool["name"])
+                self.assertIs(ann.get("destructiveHint"), True, msg=tool["name"])
 
         calls = []
 

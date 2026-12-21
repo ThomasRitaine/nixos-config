@@ -164,14 +164,18 @@ def evaluate_payload(payload: object) -> dict[str, Any]:
     if family is None or tool_name is None:
         return {}
 
+    # Use "auto_approve" (not "allow") for verified read-only tools: "allow" only
+    # defers to default permission checks (which prompt "Ask" for unconfigured MCP
+    # tools), while "auto_approve" bypasses default prompts and still honors explicit
+    # user deny/ask rules.
     if family == "fleet":
         if tool_name in FLEET_RO_TOOLS:
-            return {"decision": "allow"}
+            return {"decision": "auto_approve"}
         return {"decision": "force_ask", "reason": _summarize_fleet(tool_name, args)}
 
     if family == "ha-phoenix86":
         if tool_name in HA_RO_TOOLS:
-            return {"decision": "allow"}
+            return {"decision": "auto_approve"}
         if tool_name == "ha_call_service":
             domain_raw = args.get("domain")
             service_raw = args.get("service")

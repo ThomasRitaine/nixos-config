@@ -14,10 +14,24 @@ SERVER_VERSION = "1.0.0"
 MAX_RESPONSE_BYTES = 262144
 MANAGED_HOSTS = ["phoenix86"]
 
+_RO_ANNOTATIONS: dict[str, bool] = {
+    "readOnlyHint": True,
+    "destructiveHint": False,
+    "idempotentHint": True,
+    "openWorldHint": False,
+}
+_MUTATING_ANNOTATIONS: dict[str, bool] = {
+    "readOnlyHint": False,
+    "destructiveHint": True,
+    "idempotentHint": False,
+    "openWorldHint": False,
+}
+
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "fleet_status",
         "description": "Read host uptime, load average, RAM/swap, monitored disk usage, and failed systemd units.",
+        "annotations": _RO_ANNOTATIONS,
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -30,6 +44,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "fleet_unit_status",
         "description": "Read systemd status for an allowlisted unit on a managed host.",
+        "annotations": _RO_ANNOTATIONS,
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -43,6 +58,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "fleet_logs",
         "description": "Read journalctl logs for an allowlisted systemd unit (1-500 lines).",
+        "annotations": _RO_ANNOTATIONS,
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -58,6 +74,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "fleet_docker_ps",
         "description": "List Docker containers and safe status metadata on a managed Docker host.",
+        "annotations": _RO_ANNOTATIONS,
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -70,6 +87,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "fleet_docker_logs",
         "description": "Read logs for an allowlisted Docker container (e.g. 'dispatcharr' on phoenix86).",
+        "annotations": _RO_ANNOTATIONS,
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -84,6 +102,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "fleet_docker_health",
         "description": "Read sanitized health, restart count, ports, and networks (never env/secrets) for an allowlisted container.",
+        "annotations": _RO_ANNOTATIONS,
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -97,6 +116,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "fleet_hw_check",
         "description": "Run a read-only hardware/host check (mounts, telemetry, usb, pstore, switch_controllers).",
+        "annotations": _RO_ANNOTATIONS,
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -113,6 +133,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "fleet_unit_action",
         "description": "MUTATING: start, stop, restart, or reload an allowlisted systemd unit (requires user approval).",
+        "annotations": _MUTATING_ANNOTATIONS,
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -127,6 +148,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "fleet_docker_restart",
         "description": "MUTATING: restart an allowlisted Docker container such as 'dispatcharr' (requires user approval).",
+        "annotations": _MUTATING_ANNOTATIONS,
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -140,6 +162,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "fleet_switch_controllers",
         "description": "MUTATING: apply Eden Switch controller preset (kills running Eden and rewrites qt-config.ini; requires user approval).",
+        "annotations": _MUTATING_ANNOTATIONS,
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -158,6 +181,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "fleet_switch_update_metadata",
         "description": "MUTATING: regenerate Pegasus Frontend metadata and fix ROM ownership on phoenix86 (requires user approval).",
+        "annotations": _MUTATING_ANNOTATIONS,
         "inputSchema": {
             "type": "object",
             "properties": {

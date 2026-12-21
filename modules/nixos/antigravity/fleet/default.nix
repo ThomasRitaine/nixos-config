@@ -221,6 +221,7 @@ in
 
   systemd.user.services.antigravity-fleet-init = {
     description = "Install declarative Antigravity fleet-ops plugin and phoenix86-ops subagent";
+    before = [ "antigravity-cli-daemon.service" ];
     wantedBy = [ "default.target" ];
     unitConfig.ConditionUser = "thomas";
     serviceConfig = {
