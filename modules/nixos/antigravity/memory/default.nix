@@ -115,7 +115,7 @@ let
     [[ -d "$MEM_REPO/.git" ]] || exit 0
     cd "$MEM_REPO"
 
-    if ! git diff --quiet || ! git diff --cached --quiet; then
+    if [[ -n "$(git status --porcelain)" ]]; then
       git add -A
       git -c user.name="personal-memory" -c user.email="memory@vps-8karm" \
         commit -m "Auto-commit pre-dream edits"
@@ -146,7 +146,7 @@ let
 
     PROMPT="$(sed "s|{DREAM_DIR}|$WT_DIR|g" ${./dreaming.md})"
 
-    (cd "$WT_DIR" && PERSONAL_MEMORY_DISABLE_HOOK=1 timeout 1800 agy -p "$PROMPT" --sandbox --print-timeout 1800)
+    (cd "$WT_DIR" && PERSONAL_MEMORY_DISABLE_HOOK=1 timeout 1800 agy -p "$PROMPT" --sandbox --print-timeout 1800s)
 
     # Validation gates (abort & discard branch if anything fails)
     ${pythonEnv}/bin/python3 ${./validate_dream.py} "$WT_DIR" "$PRE_COUNT" "$PRE_PREFS"
