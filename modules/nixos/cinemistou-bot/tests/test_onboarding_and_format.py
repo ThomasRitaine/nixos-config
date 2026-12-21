@@ -8,6 +8,7 @@ import hmac
 import http.client
 import io
 import json
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -157,6 +158,7 @@ class TestOnboardingStateMachine(unittest.TestCase):
         self.mailer = mock.Mock()
         self.mailer.send_otp.side_effect = lambda to, code, name: self.sent_otps.append((to, code, name))
         self.ntfy = mock.Mock()
+        self.ntfy.notify_onboarding_approval.return_value = True
         self.svc = ReqService(
             db=self.db,
             jfa=self.jfa,
@@ -200,7 +202,7 @@ class TestOnboardingStateMachine(unittest.TestCase):
         self.assertEqual(u["email"], "alice@example.com")
         self.ntfy._publish.assert_called_once()
 
-    def test_legacy_no_email_user_links_and_syncs_jfa(self) -> None:
+    def test_legacy_no_email_user_requires_admin_approval_and_syncs_jfa(self) -> None:
         uid = "+33600000002"
         self.svc._onboarding_step({"user_id": uid, "text": "Bonjour"})
         r_email = self.svc._onboarding_step({"user_id": uid, "text": "bob@example.com"})
@@ -211,13 +213,290 @@ class TestOnboardingStateMachine(unittest.TestCase):
         self.assertEqual(len(self.sent_otps), 1)
         code = self.sent_otps[0][1]
 
-        r_ok = self.svc._onboarding_step({"user_id": uid, "text": code})
-        self.assertTrue(r_ok["verified"])
+        # OTP alone MUST NOT bind email or link the legacy account.
+        r_otp = self.svc._onboarding_step({"user_id": uid, "text": code})
+        self.assertFalse(r_otp["verified"])
+        self.assertIn("validation", r_otp["reply"])
+        self.jfa.set_user_email.assert_not_called()
+        self.assertIsNone(self.db.get_user(uid))
+        sess = self.db.get_onboarding_session(uid)
+        self.assertEqual(sess["state"], "awaiting_admin_approval")
+        self.assertIsNone(sess["otp_hash"])
+
+        self.ntfy.notify_onboarding_approval.assert_called_once()
+        args = self.ntfy.notify_onboarding_approval.call_args[0]
+        self.assertEqual(args[0], "Bob")
+        self.assertEqual(args[1], uid)
+        self.assertEqual(args[2], "bob@example.com")
+        approve_url, deny_url = args[3], args[4]
+        self.assertIn("/admin/action/", approve_url)
+        self.assertIn("/admin/action/", deny_url)
+        approve_tok = approve_url.rsplit("/", 1)[1]
+        deny_tok = deny_url.rsplit("/", 1)[1]
+
+        # Follow-up WA message while pending must not send duplicate ntfy prompts.
+        r_wait = self.svc._onboarding_step({"user_id": uid, "text": "Allô ?"})
+        self.assertFalse(r_wait["verified"])
+        self.assertIn("attente de validation", r_wait["reply"])
+        self.assertEqual(self.ntfy.notify_onboarding_approval.call_count, 1)
+
+        # Admin Approve binds email, creates user, clears session, queues welcome, and invalidates both tokens.
+        r_app = self.svc._approval_action({"token": approve_tok})
+        self.assertTrue(r_app["ok"])
+        self.assertEqual(r_app["action"], "approve")
         self.jfa.set_user_email.assert_called_once_with("jf-bob", "bob@example.com")
         u = self.db.get_user(uid)
+        self.assertIsNotNone(u)
         self.assertEqual(u["jellyfin_user_id"], "jf-bob")
         self.assertEqual(u["email"], "bob@example.com")
+        self.assertIsNone(self.db.get_onboarding_session(uid))
+        pending = self.db.list_pending_notifications()
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["requester_id"], uid)
+        self.assertEqual(pending[0]["kind"], "onboarding_approved")
         self.assertIn("[jfa-go synced]", self.ntfy._publish.call_args[0][0]["message"])
+
+        # Replaying either token must fail.
+        self.assertEqual(
+            self.svc._approval_action({"token": approve_tok}),
+            {"ok": False, "error": "invalid_or_expired"},
+        )
+        self.assertEqual(
+            self.svc._approval_action({"token": deny_tok}),
+            {"ok": False, "error": "invalid_or_expired"},
+        )
+
+    def test_legacy_no_email_deny_blocks_takeover(self) -> None:
+        uid = "+33600000003"
+        self.svc._onboarding_step({"user_id": uid, "text": "Bonjour"})
+        self.svc._onboarding_step({"user_id": uid, "text": "attacker@evil.com"})
+        self.svc._onboarding_step({"user_id": uid, "text": "Bob"})
+        code = self.sent_otps[-1][1]
+        r_otp = self.svc._onboarding_step({"user_id": uid, "text": code})
+        self.assertFalse(r_otp["verified"])
+        _, _, _, approve_url, deny_url = self.ntfy.notify_onboarding_approval.call_args[0]
+        approve_tok = approve_url.rsplit("/", 1)[1]
+        deny_tok = deny_url.rsplit("/", 1)[1]
+
+        r_deny = self.svc._approval_action({"token": deny_tok})
+        self.assertTrue(r_deny["ok"])
+        self.assertEqual(r_deny["action"], "deny")
+        self.jfa.set_user_email.assert_not_called()
+        self.assertIsNone(self.db.get_user(uid))
+        sess = self.db.get_onboarding_session(uid)
+        self.assertIsNotNone(sess)
+        self.assertEqual(sess["state"], "awaiting_email")
+        self.assertEqual(sess["reply_count_24h"], 4)
+        pending = self.db.list_pending_notifications()
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["kind"], "onboarding_denied")
+        self.assertEqual(
+            self.svc._approval_action({"token": approve_tok}),
+            {"ok": False, "error": "invalid_or_expired"},
+        )
+
+    def test_legacy_cancel_invalidates_pending_approval_and_toctou_guards(self) -> None:
+        # 1. User cancelling invalidates pending approval tokens.
+        uid1 = "+33600000004"
+        self.svc._onboarding_step({"user_id": uid1, "text": "Bonjour"})
+        self.svc._onboarding_step({"user_id": uid1, "text": "bob@example.com"})
+        self.svc._onboarding_step({"user_id": uid1, "text": "Bob"})
+        self.svc._onboarding_step({"user_id": uid1, "text": self.sent_otps[-1][1]})
+        approve_tok1 = self.ntfy.notify_onboarding_approval.call_args[0][3].rsplit("/", 1)[1]
+        self.svc._onboarding_step({"user_id": uid1, "text": "annuler"})
+        self.assertEqual(
+            self.svc._approval_action({"token": approve_tok1}),
+            {"ok": False, "error": "invalid_or_expired"},
+        )
+
+        # 2. TOCTOU: legacy account promoted to admin before admin approves.
+        uid2 = "+33600000005"
+        self.svc._onboarding_step({"user_id": uid2, "text": "Bonjour"})
+        self.svc._onboarding_step({"user_id": uid2, "text": "bob@example.com"})
+        self.svc._onboarding_step({"user_id": uid2, "text": "Bob"})
+        self.svc._onboarding_step({"user_id": uid2, "text": self.sent_otps[-1][1]})
+        approve_tok2 = self.ntfy.notify_onboarding_approval.call_args[0][3].rsplit("/", 1)[1]
+        orig_users = list(self.jfa.list_users.return_value)
+        self.jfa.list_users.return_value = [
+            dict(u, admin=True) if u["id"] == "jf-bob" else u for u in orig_users
+        ]
+        r_adm = self.svc._approval_action({"token": approve_tok2})
+        self.assertFalse(r_adm["ok"])
+        self.assertEqual(r_adm["error"], "account_is_admin")
+        self.jfa.set_user_email.assert_not_called()
+        self.assertIsNone(self.db.get_user(uid2))
+
+        # 3. TOCTOU: different email added before admin approves.
+        self.jfa.list_users.return_value = orig_users
+        uid3 = "+33600000006"
+        self.svc._onboarding_step({"user_id": uid3, "text": "Bonjour"})
+        self.svc._onboarding_step({"user_id": uid3, "text": "bob@example.com"})
+        self.svc._onboarding_step({"user_id": uid3, "text": "Bob"})
+        self.svc._onboarding_step({"user_id": uid3, "text": self.sent_otps[-1][1]})
+        approve_tok3 = self.ntfy.notify_onboarding_approval.call_args[0][3].rsplit("/", 1)[1]
+        self.jfa.list_users.return_value = [
+            dict(u, email="realbob@example.com") if u["id"] == "jf-bob" else u for u in orig_users
+        ]
+        r_chg = self.svc._approval_action({"token": approve_tok3})
+        self.assertFalse(r_chg["ok"])
+        self.assertEqual(r_chg["error"], "email_changed")
+        self.jfa.set_user_email.assert_not_called()
+        self.assertIsNone(self.db.get_user(uid3))
+
+        # 4. TOCTOU: linked to another WhatsApp number before admin approves.
+        self.jfa.list_users.return_value = orig_users
+        uid4 = "+33600000007"
+        self.svc._onboarding_step({"user_id": uid4, "text": "Bonjour"})
+        self.svc._onboarding_step({"user_id": uid4, "text": "bob@example.com"})
+        self.svc._onboarding_step({"user_id": uid4, "text": "Bob"})
+        self.svc._onboarding_step({"user_id": uid4, "text": self.sent_otps[-1][1]})
+        approve_tok4 = self.ntfy.notify_onboarding_approval.call_args[0][3].rsplit("/", 1)[1]
+        self.db.add_user("+33688888888", "Bob", jellyfin_user_id="jf-bob", email="realbob@example.com")
+        r_lnk = self.svc._approval_action({"token": approve_tok4})
+        self.assertFalse(r_lnk["ok"])
+        self.assertEqual(r_lnk["error"], "already_linked")
+        self.jfa.set_user_email.assert_not_called()
+        self.assertIsNone(self.db.get_user(uid4))
+
+    def test_legacy_ntfy_failure_cancels_approval_and_allows_retry(self) -> None:
+        uid = "+33600000008"
+        self.ntfy.notify_onboarding_approval.return_value = False
+        self.svc._onboarding_step({"user_id": uid, "text": "Bonjour"})
+        self.svc._onboarding_step({"user_id": uid, "text": "bob@example.com"})
+        self.svc._onboarding_step({"user_id": uid, "text": "Bob"})
+        code = self.sent_otps[-1][1]
+        r_fail = self.svc._onboarding_step({"user_id": uid, "text": code})
+        self.assertFalse(r_fail["verified"])
+        self.assertIn("prévenir Thomas", r_fail["reply"])
+        approve_tok = self.ntfy.notify_onboarding_approval.call_args[0][3].rsplit("/", 1)[1]
+        self.assertEqual(
+            self.svc._approval_action({"token": approve_tok}),
+            {"ok": False, "error": "invalid_or_expired"},
+        )
+        self.assertEqual(self.db.get_onboarding_session(uid)["state"], "awaiting_otp")
+        self.jfa.set_user_email.assert_not_called()
+        self.assertIsNone(self.db.get_user(uid))
+
+        # Retry succeeds once ntfy recovers.
+        self.ntfy.notify_onboarding_approval.return_value = True
+        r_retry = self.svc._onboarding_step({"user_id": uid, "text": code})
+        self.assertFalse(r_retry["verified"])
+        self.assertEqual(self.db.get_onboarding_session(uid)["state"], "awaiting_admin_approval")
+        approve_tok2 = self.ntfy.notify_onboarding_approval.call_args[0][3].rsplit("/", 1)[1]
+        self.assertTrue(self.svc._approval_action({"token": approve_tok2})["ok"])
+        self.assertIsNotNone(self.db.get_user(uid))
+
+    def test_unique_jf_id_index_transient_retry_expiry_processing_and_already_verified(self) -> None:
+        # 1. Unique partial index rejects duplicate jellyfin_user_id at DB level.
+        self.db.add_user("+33610000001", "Alice", jellyfin_user_id="jf-unique", email="a@example.com")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.add_user("+33610000002", "Alice2", jellyfin_user_id="jf-unique", email="b@example.com")
+
+        # 2. Transient jfa_unavailable releases tokens back to pending and allows retry of same token.
+        uid1 = "+33610000010"
+        self.svc._onboarding_step({"user_id": uid1, "text": "Bonjour"})
+        self.svc._onboarding_step({"user_id": uid1, "text": "bob@example.com"})
+        self.svc._onboarding_step({"user_id": uid1, "text": "Bob"})
+        self.svc._onboarding_step({"user_id": uid1, "text": self.sent_otps[-1][1]})
+        approve_tok1 = self.ntfy.notify_onboarding_approval.call_args[0][3].rsplit("/", 1)[1]
+        orig_users = list(self.jfa.list_users.return_value)
+        self.jfa.list_users.side_effect = RuntimeError("jfa down")
+        r_down = self.svc._approval_action({"token": approve_tok1})
+        self.assertFalse(r_down["ok"])
+        self.assertEqual(r_down["error"], "jfa_unavailable")
+        self.assertEqual(self.db.get_onboarding_session(uid1)["state"], "awaiting_admin_approval")
+        self.assertEqual(self.db.get_latest_onboarding_approval(uid1)["status"], "pending")
+        self.jfa.list_users.side_effect = None
+        self.jfa.list_users.return_value = orig_users
+        r_ok = self.svc._approval_action({"token": approve_tok1})
+        self.assertTrue(r_ok["ok"])
+        self.assertIsNotNone(self.db.get_user(uid1))
+        self.db.remove_user(uid1)
+
+        # 3. account_missing and account_disabled TOCTOU guards.
+        for label, mod_users, want_err in (
+            ("missing", [u for u in orig_users if u["id"] != "jf-bob"], "account_missing"),
+            ("disabled", [dict(u, disabled=True) if u["id"] == "jf-bob" else u for u in orig_users], "account_disabled"),
+        ):
+            self.jfa.list_users.return_value = orig_users
+            uid_t = f"+3361000002{0 if label == 'missing' else 1}"
+            self.svc._onboarding_step({"user_id": uid_t, "text": "Bonjour"})
+            self.svc._onboarding_step({"user_id": uid_t, "text": "bob@example.com"})
+            self.svc._onboarding_step({"user_id": uid_t, "text": "Bob"})
+            self.svc._onboarding_step({"user_id": uid_t, "text": self.sent_otps[-1][1]})
+            tok_t = self.ntfy.notify_onboarding_approval.call_args[0][3].rsplit("/", 1)[1]
+            self.jfa.list_users.return_value = mod_users
+            res_t = self.svc._approval_action({"token": tok_t})
+            self.assertFalse(res_t["ok"])
+            self.assertEqual(res_t["error"], want_err)
+            self.assertIsNone(self.db.get_user(uid_t))
+        self.jfa.list_users.return_value = orig_users
+
+        # 4. awaiting_admin_approval expires after 23h30m TTL.
+        uid_exp = "+33610000030"
+        self.svc._onboarding_step({"user_id": uid_exp, "text": "Bonjour"})
+        self.svc._onboarding_step({"user_id": uid_exp, "text": "bob@example.com"})
+        self.svc._onboarding_step({"user_id": uid_exp, "text": "Bob"})
+        self.svc._onboarding_step({"user_id": uid_exp, "text": self.sent_otps[-1][1]})
+        self.now += 23 * 3600 + 30 * 60 + 1
+        r_exp = self.svc._onboarding_step({"user_id": uid_exp, "text": "Toujours en attente ?"})
+        self.assertFalse(r_exp["verified"])
+        self.assertIn("expiré", r_exp["reply"])
+        self.assertEqual(self.db.get_onboarding_session(uid_exp)["state"], "awaiting_email")
+
+        # 5. Cancelling while status='processing' is refused; startup recovery restores valid processing rows.
+        uid_proc = "+33610000031"
+        self.svc._onboarding_step({"user_id": uid_proc, "text": "Bonjour"})
+        self.svc._onboarding_step({"user_id": uid_proc, "text": "bob@example.com"})
+        self.svc._onboarding_step({"user_id": uid_proc, "text": "Bob"})
+        self.svc._onboarding_step({"user_id": uid_proc, "text": self.sent_otps[-1][1]})
+        tok_proc = self.ntfy.notify_onboarding_approval.call_args[0][3].rsplit("/", 1)[1]
+        consumed = self.db.consume_onboarding_approval_token(tok_proc, now=self.now)
+        self.assertEqual(consumed["status"], "processing")
+        r_busy = self.svc._onboarding_step({"user_id": uid_proc, "text": "annuler"})
+        self.assertIn("en cours de validation", r_busy["reply"])
+        self.assertEqual(self.db.recover_stale_processing_approvals(now=self.now, stale_after_sec=0), 1)
+        self.assertEqual(self.db.get_latest_onboarding_approval(uid_proc)["status"], "pending")
+
+        # 6. Manually linked user does not get misleading denied WA message.
+        uid_man = "+33610000032"
+        self.db.add_user(uid_man, "Bob", jellyfin_user_id="jf-bob", email="bob@example.com")
+        aid, _app, deny_man = self.db.create_onboarding_approval(
+            user_id=uid_man, jf_id="jf-bob", jf_name="Bob", pending_email="bob@example.com", now=self.now
+        )
+        pending_before = len(self.db.list_pending_notifications())
+        r_man = self.svc._approval_action({"token": deny_man})
+        self.assertTrue(r_man["ok"])
+        self.assertTrue(r_man.get("already_verified"))
+        self.assertEqual(len(self.db.list_pending_notifications()), pending_before)
+        self.assertEqual(aid > 0, True)
+
+    def test_gateway_admin_action_failed_onboarding_approval_returns_500(self) -> None:
+        state = GatewayState(
+            verify_token="vt",
+            app_secret="sec",
+            adapter=mock.Mock(),
+            runner=mock.Mock(),
+            rpc_fn=lambda m, _p: {"ok": False, "approval_id": 7, "error": "jfa_unavailable"} if m == "approval_action" else {},
+        )
+        server = create_server("127.0.0.1", 0, state)
+        port = server.server_address[1]
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn.request("POST", "/admin/action/any-valid-looking-tok")
+                resp = conn.getresponse()
+                body = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(resp.status, 500)
+                self.assertEqual(body, {"ok": False, "approval_id": 7})
+            finally:
+                conn.close()
+        finally:
+            server.shutdown()
+            state.shutdown()
+            server.server_close()
 
     def test_security_guardrails_admin_overwrite_duplicate_lockout_and_ratelimit(self) -> None:
         # 1. Admin account rejected on email match and username match.

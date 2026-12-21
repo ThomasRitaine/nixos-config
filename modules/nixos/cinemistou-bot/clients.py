@@ -1245,6 +1245,24 @@ class NtfyClient:
             }
         )
 
+    def notify_onboarding_approval(
+        self, jf_name: str, user_id: str, email: str, approve_url: str, deny_url: str
+    ) -> bool:
+        return self._publish(
+            {
+                "title": f"Onboarding: {jf_name}",
+                "message": (
+                    f"Legacy email-less account '{jf_name}': {user_id} verified {email} via OTP "
+                    f"and requests binding this email & linking WhatsApp."
+                ),
+                "priority": 4,
+                "actions": [
+                    {"action": "http", "label": "Approve", "url": approve_url, "method": "POST", "clear": True},
+                    {"action": "http", "label": "Deny", "url": deny_url, "method": "POST", "clear": True},
+                ],
+            }
+        )
+
     def notify_alert(self, title: str, message: str) -> bool:
         return self._publish({"title": title, "message": message, "priority": 4})
 

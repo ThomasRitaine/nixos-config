@@ -636,6 +636,12 @@ def _make_handler(state: GatewayState) -> type[BaseHTTPRequestHandler]:
                             ensure_ascii=False,
                         ).encode("utf-8")
                         self._send(500, body, "application/json; charset=utf-8")
+                    elif res.get("approval_id"):
+                        body = json.dumps(
+                            {"ok": False, "approval_id": res["approval_id"]},
+                            ensure_ascii=False,
+                        ).encode("utf-8")
+                        self._send(500, body, "application/json; charset=utf-8")
                     else:
                         self._send(404, b"not found", "text/plain; charset=utf-8")
                     return

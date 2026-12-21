@@ -218,6 +218,25 @@ class StateDB:
                     flood_alert_sent INTEGER NOT NULL DEFAULT 0
                 );
 
+                CREATE TABLE IF NOT EXISTS onboarding_approvals (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id TEXT NOT NULL,
+                    jf_id TEXT NOT NULL,
+                    jf_name TEXT NOT NULL,
+                    pending_email TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS onboarding_approval_tokens (
+                    token_hash TEXT PRIMARY KEY,
+                    approval_id INTEGER NOT NULL REFERENCES onboarding_approvals(id) ON DELETE CASCADE,
+                    action TEXT NOT NULL CHECK (action IN ('approve', 'deny')),
+                    expires_at INTEGER NOT NULL,
+                    consumed_at INTEGER
+                );
+
                 CREATE TABLE IF NOT EXISTS audit_log (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     ts INTEGER NOT NULL,
@@ -229,6 +248,8 @@ class StateDB:
                 CREATE INDEX IF NOT EXISTS idx_candidates_expires ON candidates(expires_at);
                 CREATE INDEX IF NOT EXISTS idx_requests_status ON requests(status);
                 CREATE INDEX IF NOT EXISTS idx_approval_req ON approval_tokens(request_id);
+                CREATE INDEX IF NOT EXISTS idx_onboarding_approval_user ON onboarding_approvals(user_id, status);
+                CREATE INDEX IF NOT EXISTS idx_onboarding_approval_tok ON onboarding_approval_tokens(approval_id);
                 CREATE INDEX IF NOT EXISTS idx_outbox_pending ON outbound_notifications(sent_at, id);
                 """
             )
@@ -241,6 +262,13 @@ class StateDB:
                 self.conn.execute("ALTER TABLE users ADD COLUMN jellyfin_user_id TEXT")
             if "email" not in cols:
                 self.conn.execute("ALTER TABLE users ADD COLUMN email TEXT")
+            self.conn.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_users_jellyfin_user_id_unique
+                    ON users(jellyfin_user_id)
+                    WHERE jellyfin_user_id IS NOT NULL AND jellyfin_user_id != ''
+                """
+            )
 
     def audit(self, actor: str, action: str, details: dict[str, Any] | None = None) -> None:
         now = int(time.time())
@@ -1126,6 +1154,284 @@ class StateDB:
         uid = normalize_phone_id(user_id)
         with self._lock:
             self.conn.execute("DELETE FROM onboarding_sessions WHERE user_id = ?", (uid,))
+
+    def create_onboarding_approval(
+        self,
+        *,
+        user_id: str,
+        jf_id: str,
+        jf_name: str,
+        pending_email: str,
+        ttl_sec: int = 23 * 3600 + 30 * 60,
+        now: int | None = None,
+    ) -> tuple[int, str, str]:
+        """Cancel prior pending approvals for user_id, insert new pending row, and mint single-use tokens."""
+        uid = normalize_phone_id(user_id)
+        ts = int(time.time()) if now is None else now
+        expires_at = ts + ttl_sec
+        approve_raw = secrets.token_urlsafe(32)
+        deny_raw = secrets.token_urlsafe(32)
+        with self._lock:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                self.conn.execute(
+                    """
+                    UPDATE onboarding_approval_tokens
+                    SET consumed_at = ?
+                    WHERE consumed_at IS NULL
+                      AND approval_id IN (
+                          SELECT id FROM onboarding_approvals WHERE user_id = ? AND status = 'pending'
+                      )
+                    """,
+                    (ts, uid),
+                )
+                self.conn.execute(
+                    """
+                    UPDATE onboarding_approvals
+                    SET status = 'cancelled', updated_at = ?
+                    WHERE user_id = ? AND status = 'pending'
+                    """,
+                    (ts, uid),
+                )
+                cur = self.conn.execute(
+                    """
+                    INSERT INTO onboarding_approvals (
+                        user_id, jf_id, jf_name, pending_email, status, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, 'pending', ?, ?)
+                    """,
+                    (uid, jf_id.strip(), jf_name, pending_email.strip().lower(), ts, ts),
+                )
+                approval_id = int(cur.lastrowid)
+                self.conn.execute(
+                    """
+                    INSERT INTO onboarding_approval_tokens (token_hash, approval_id, action, expires_at, consumed_at)
+                    VALUES (?, ?, 'approve', ?, NULL)
+                    """,
+                    (sha256_hex(approve_raw), approval_id, expires_at),
+                )
+                self.conn.execute(
+                    """
+                    INSERT INTO onboarding_approval_tokens (token_hash, approval_id, action, expires_at, consumed_at)
+                    VALUES (?, ?, 'deny', ?, NULL)
+                    """,
+                    (sha256_hex(deny_raw), approval_id, expires_at),
+                )
+                self.conn.execute("COMMIT")
+            except Exception:
+                self.conn.execute("ROLLBACK")
+                raise
+        return approval_id, approve_raw, deny_raw
+
+    def cancel_pending_onboarding_approvals(self, user_id: str, *, now: int | None = None) -> bool:
+        """Cancel pending approvals for user_id; returns False if one is currently processing."""
+        uid = normalize_phone_id(user_id)
+        ts = int(time.time()) if now is None else now
+        with self._lock:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                in_flight = self.conn.execute(
+                    "SELECT 1 FROM onboarding_approvals WHERE user_id = ? AND status = 'processing' LIMIT 1",
+                    (uid,),
+                ).fetchone()
+                if in_flight:
+                    self.conn.execute("COMMIT")
+                    return False
+                self.conn.execute(
+                    """
+                    UPDATE onboarding_approval_tokens
+                    SET consumed_at = ?
+                    WHERE consumed_at IS NULL
+                      AND approval_id IN (
+                          SELECT id FROM onboarding_approvals WHERE user_id = ? AND status = 'pending'
+                      )
+                    """,
+                    (ts, uid),
+                )
+                self.conn.execute(
+                    """
+                    UPDATE onboarding_approvals
+                    SET status = 'cancelled', updated_at = ?
+                    WHERE user_id = ? AND status = 'pending'
+                    """,
+                    (ts, uid),
+                )
+                self.conn.execute("COMMIT")
+                return True
+            except Exception:
+                self.conn.execute("ROLLBACK")
+                raise
+
+    def get_latest_onboarding_approval(self, user_id: str) -> dict[str, Any] | None:
+        uid = normalize_phone_id(user_id)
+        with self._lock:
+            row = self.conn.execute(
+                """
+                SELECT a.id, a.user_id, a.jf_id, a.jf_name, a.pending_email, a.status,
+                       a.created_at, a.updated_at, MAX(t.expires_at) AS expires_at
+                FROM onboarding_approvals a
+                LEFT JOIN onboarding_approval_tokens t ON t.approval_id = a.id
+                WHERE a.user_id = ?
+                GROUP BY a.id
+                ORDER BY a.id DESC
+                LIMIT 1
+                """,
+                (uid,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def release_onboarding_approval_for_retry(
+        self,
+        approval_id: int,
+        *,
+        now: int | None = None,
+    ) -> None:
+        """Revert a processing approval back to pending and unconsume its tokens on transient failure."""
+        ts = int(time.time()) if now is None else now
+        with self._lock:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self.conn.execute(
+                    """
+                    UPDATE onboarding_approvals
+                    SET status = 'pending', updated_at = ?
+                    WHERE id = ? AND status = 'processing'
+                    """,
+                    (ts, int(approval_id)),
+                )
+                if cur.rowcount == 1:
+                    self.conn.execute(
+                        "UPDATE onboarding_approval_tokens SET consumed_at = NULL WHERE approval_id = ?",
+                        (int(approval_id),),
+                    )
+                self.conn.execute("COMMIT")
+            except Exception:
+                self.conn.execute("ROLLBACK")
+                raise
+
+    def recover_stale_processing_approvals(
+        self,
+        *,
+        now: int | None = None,
+        stale_after_sec: int = 0,
+    ) -> int:
+        """Recover approvals left in 'processing' after crash/restart."""
+        ts = int(time.time()) if now is None else now
+        cutoff = ts - stale_after_sec
+        recovered = 0
+        with self._lock:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                rows = self.conn.execute(
+                    """
+                    SELECT a.id, MAX(t.expires_at) AS max_exp
+                    FROM onboarding_approvals a
+                    LEFT JOIN onboarding_approval_tokens t ON t.approval_id = a.id
+                    WHERE a.status = 'processing' AND a.updated_at <= ?
+                    GROUP BY a.id
+                    """,
+                    (cutoff,),
+                ).fetchall()
+                for row in rows:
+                    aid = int(row["id"])
+                    max_exp = int(row["max_exp"] or 0)
+                    if max_exp > ts:
+                        self.conn.execute(
+                            "UPDATE onboarding_approvals SET status = 'pending', updated_at = ? WHERE id = ?",
+                            (ts, aid),
+                        )
+                        self.conn.execute(
+                            "UPDATE onboarding_approval_tokens SET consumed_at = NULL WHERE approval_id = ?",
+                            (aid,),
+                        )
+                    else:
+                        self.conn.execute(
+                            "UPDATE onboarding_approvals SET status = 'failed', updated_at = ? WHERE id = ?",
+                            (ts, aid),
+                        )
+                    recovered += 1
+                self.conn.execute("COMMIT")
+            except Exception:
+                self.conn.execute("ROLLBACK")
+                raise
+        return recovered
+
+    def consume_onboarding_approval_token(
+        self,
+        raw_token: str,
+        *,
+        now: int | None = None,
+    ) -> dict[str, Any] | None:
+        """Atomically consume onboarding approval token and invalidate both Approve and Deny tokens."""
+        if not raw_token:
+            return None
+        ts = int(time.time()) if now is None else now
+        token_hash = sha256_hex(raw_token)
+        with self._lock:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self.conn.execute(
+                    """
+                    SELECT t.approval_id, t.action, t.expires_at, t.consumed_at,
+                           a.user_id, a.jf_id, a.jf_name, a.pending_email, a.status
+                    FROM onboarding_approval_tokens t
+                    JOIN onboarding_approvals a ON a.id = t.approval_id
+                    WHERE t.token_hash = ?
+                    """,
+                    (token_hash,),
+                ).fetchone()
+                if (
+                    not row
+                    or row["consumed_at"] is not None
+                    or int(row["expires_at"]) <= ts
+                    or str(row["status"]) != "pending"
+                ):
+                    self.conn.execute("ROLLBACK")
+                    return None
+                approval_id = int(row["approval_id"])
+                action = str(row["action"])
+                cur = self.conn.execute(
+                    """
+                    UPDATE onboarding_approval_tokens
+                    SET consumed_at = ?
+                    WHERE approval_id = ? AND consumed_at IS NULL
+                    """,
+                    (ts, approval_id),
+                )
+                if cur.rowcount < 1:
+                    self.conn.execute("ROLLBACK")
+                    return None
+                new_status = "processing" if action == "approve" else "denied"
+                self.conn.execute(
+                    "UPDATE onboarding_approvals SET status = ?, updated_at = ? WHERE id = ?",
+                    (new_status, ts, approval_id),
+                )
+                self.conn.execute("COMMIT")
+                return {
+                    "approval_id": approval_id,
+                    "action": action,
+                    "status": new_status,
+                    "user_id": str(row["user_id"]),
+                    "jf_id": str(row["jf_id"]),
+                    "jf_name": str(row["jf_name"]),
+                    "pending_email": str(row["pending_email"]),
+                }
+            except Exception:
+                self.conn.execute("ROLLBACK")
+                raise
+
+    def update_onboarding_approval_status(
+        self,
+        approval_id: int,
+        status: str,
+        *,
+        now: int | None = None,
+    ) -> None:
+        ts = int(time.time()) if now is None else now
+        with self._lock:
+            self.conn.execute(
+                "UPDATE onboarding_approvals SET status = ?, updated_at = ? WHERE id = ?",
+                (status, ts, int(approval_id)),
+            )
 
     def reset_onboarding_state_preserving_limits(
         self,

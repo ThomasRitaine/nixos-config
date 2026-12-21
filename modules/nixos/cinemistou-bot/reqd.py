@@ -12,6 +12,7 @@ import secrets
 import shutil
 import signal
 import socketserver
+import sqlite3
 import sys
 import threading
 import time
@@ -457,6 +458,18 @@ class ReqService:
         self.jfa = jfa or JfaGoClient(self.resolver, self.secrets)
         self.mailer = mailer or SmtpOtpSender(self.secrets)
         self.now_fn = now_fn
+        self._jf_locks_guard = threading.Lock()
+        self._jf_locks: dict[str, threading.Lock] = {}
+        self.db.recover_stale_processing_approvals(now=self.now_fn(), stale_after_sec=0)
+
+    def _get_jf_lock(self, jf_id: str) -> threading.Lock:
+        key = str(jf_id or "").strip()
+        with self._jf_locks_guard:
+            lock = self._jf_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._jf_locks[key] = lock
+            return lock
 
     def handle(self, method: str, params: dict[str, Any]) -> Any:
         dispatch = {
@@ -1025,10 +1038,246 @@ class ReqService:
             "needs_downscale": bool(cand["needs_downscale"]),
         }
 
+    def _handle_onboarding_approval(self, onb: dict[str, Any]) -> dict[str, Any]:
+        approval_id = int(onb["approval_id"])
+        action = str(onb["action"])
+        uid = str(onb["user_id"])
+        jf_id = str(onb["jf_id"])
+        jf_name = str(onb["jf_name"])
+        pending_email = str(onb["pending_email"]).strip().lower()
+        now = self.now_fn()
+
+        if action == "deny":
+            if self.db.get_user(uid):
+                self.db.delete_onboarding_session(uid)
+                self.db.audit(
+                    "admin",
+                    "onboarding_deny_already_verified",
+                    {"approval_id": approval_id, "user_id": uid, "jf_id": jf_id},
+                )
+                return {
+                    "ok": True,
+                    "approval_id": approval_id,
+                    "action": "deny",
+                    "user_id": uid,
+                    "jf_name": jf_name,
+                    "already_verified": True,
+                }
+            self.db.reset_onboarding_state_preserving_limits(uid, state="awaiting_email", now=now)
+            self.db.enqueue_notification(
+                uid,
+                "Désolé, la liaison de ton compte Cinemistou n'a pas été approuvée par Thomas. N'hésite pas à voir directement avec lui.",
+                kind="onboarding_denied",
+            )
+            self.db.audit(
+                "admin",
+                "onboarding_denied",
+                {
+                    "approval_id": approval_id,
+                    "user_id": uid,
+                    "jf_id": jf_id,
+                    "jf_name": jf_name,
+                    "email": pending_email,
+                },
+            )
+            return {
+                "ok": True,
+                "approval_id": approval_id,
+                "action": "deny",
+                "user_id": uid,
+                "jf_name": jf_name,
+            }
+
+        with self._get_jf_lock(jf_id):
+            if self.db.get_user(uid):
+                self.db.update_onboarding_approval_status(approval_id, "approved", now=now)
+                self.db.delete_onboarding_session(uid)
+                self.db.audit(
+                    "admin",
+                    "onboarding_approve_already_verified",
+                    {"approval_id": approval_id, "user_id": uid, "jf_id": jf_id},
+                )
+                return {
+                    "ok": True,
+                    "approval_id": approval_id,
+                    "action": "approve",
+                    "user_id": uid,
+                    "jf_name": jf_name,
+                    "already_verified": True,
+                }
+
+            # Guard 1: ensure Jellyfin account was not linked in the meantime.
+            if self.db.get_user_by_jellyfin_id(jf_id):
+                self.db.update_onboarding_approval_status(approval_id, "failed", now=now)
+                self.db.reset_onboarding_state_preserving_limits(uid, state="awaiting_email", now=now)
+                self.db.enqueue_notification(
+                    uid,
+                    "Désolé, ce compte Cinemistou vient déjà d'être lié à un autre numéro WhatsApp. Vois avec Thomas si besoin.",
+                    kind="onboarding_failed",
+                )
+                self.ntfy.notify_alert(
+                    "Cinemistou Onboarding Approval Failed",
+                    f"{jf_name} ({pending_email}, {uid}): account already linked to another WhatsApp number.",
+                )
+                self.db.audit(
+                    "admin",
+                    "onboarding_approve_failed",
+                    {
+                        "approval_id": approval_id,
+                        "user_id": uid,
+                        "jf_id": jf_id,
+                        "reason": "already_linked",
+                    },
+                )
+                return {"ok": False, "error": "already_linked", "approval_id": approval_id}
+
+            # Guard 2: re-fetch jfa-go users to prevent TOCTOU (admin/disabled/email change).
+            try:
+                users = self.jfa.list_users()
+            except Exception as exc:
+                print(f"onboarding approval jfa list_users error: {exc}", file=sys.stderr)
+                self.db.release_onboarding_approval_for_retry(approval_id, now=now)
+                self.ntfy.notify_alert(
+                    "Cinemistou Onboarding Approval Retry Needed",
+                    f"{jf_name} ({pending_email}, {uid}): jfa-go lookup failed ({exc}); tap Approve again once recovered.",
+                )
+                self.db.audit(
+                    "admin",
+                    "onboarding_approve_transient_error",
+                    {
+                        "approval_id": approval_id,
+                        "user_id": uid,
+                        "jf_id": jf_id,
+                        "reason": f"jfa_lookup_failed: {exc}",
+                    },
+                )
+                return {"ok": False, "error": "jfa_unavailable", "approval_id": approval_id}
+
+            live_match = next((u for u in users if str(u.get("id") or "") == jf_id), None)
+            existing_email = str((live_match or {}).get("email") or "").strip().lower()
+            if (
+                not live_match
+                or live_match.get("disabled")
+                or live_match.get("admin")
+                or existing_email not in ("", pending_email)
+            ):
+                reason = (
+                    "account_missing"
+                    if not live_match
+                    else "account_disabled"
+                    if live_match.get("disabled")
+                    else "account_is_admin"
+                    if live_match.get("admin")
+                    else "email_changed"
+                )
+                self.db.update_onboarding_approval_status(approval_id, "failed", now=now)
+                self.db.reset_onboarding_state_preserving_limits(uid, state="awaiting_email", now=now)
+                self.db.enqueue_notification(
+                    uid,
+                    "Désolé, ce compte Cinemistou ne peut plus être lié automatiquement. Vois directement avec Thomas.",
+                    kind="onboarding_failed",
+                )
+                self.ntfy.notify_alert(
+                    "Cinemistou Onboarding Approval Failed",
+                    f"{jf_name} ({pending_email}, {uid}): ineligible on approve ({reason}).",
+                )
+                self.db.audit(
+                    "admin",
+                    "onboarding_approve_failed",
+                    {
+                        "approval_id": approval_id,
+                        "user_id": uid,
+                        "jf_id": jf_id,
+                        "reason": reason,
+                    },
+                )
+                return {"ok": False, "error": reason, "approval_id": approval_id}
+
+            synced = False
+            if existing_email != pending_email:
+                try:
+                    synced = bool(self.jfa.set_user_email(jf_id, pending_email))
+                except Exception as exc:
+                    print(f"onboarding approval jfa set_user_email error: {exc}", file=sys.stderr)
+                    synced = False
+                if not synced:
+                    self.ntfy.notify_alert(
+                        "Cinemistou jfa-go Email Sync Failed",
+                        f"{jf_name} ({pending_email}): email sync failed after admin approval.",
+                    )
+
+            try:
+                self.db.add_user(uid, jf_name, channel="wa", jellyfin_user_id=jf_id, email=pending_email)
+            except sqlite3.IntegrityError:
+                self.db.update_onboarding_approval_status(approval_id, "failed", now=now)
+                self.db.reset_onboarding_state_preserving_limits(uid, state="awaiting_email", now=now)
+                self.db.enqueue_notification(
+                    uid,
+                    "Désolé, ce compte Cinemistou vient déjà d'être lié à un autre numéro WhatsApp. Vois avec Thomas si besoin.",
+                    kind="onboarding_failed",
+                )
+                self.ntfy.notify_alert(
+                    "Cinemistou Onboarding Approval Failed",
+                    f"{jf_name} ({pending_email}, {uid}): account already linked (unique constraint).",
+                )
+                self.db.audit(
+                    "admin",
+                    "onboarding_approve_failed",
+                    {
+                        "approval_id": approval_id,
+                        "user_id": uid,
+                        "jf_id": jf_id,
+                        "reason": "already_linked",
+                    },
+                )
+                return {"ok": False, "error": "already_linked", "approval_id": approval_id}
+
+            self.db.update_onboarding_approval_status(approval_id, "approved", now=now)
+            self.db.delete_onboarding_session(uid)
+            self.db.enqueue_notification(
+                uid,
+                (
+                    f"Bonne nouvelle *{jf_name}* ! Thomas a validé ton compte. "
+                    "Ton numéro WhatsApp est maintenant lié à Cinemistou ! "
+                    "Tu peux me demander n'importe quel film ou série dès maintenant (ex : « Ajoute Dune en français »)."
+                ),
+                kind="onboarding_approved",
+            )
+            self.db.audit(
+                "admin",
+                "onboarding_approved",
+                {
+                    "approval_id": approval_id,
+                    "user_id": uid,
+                    "jf_id": jf_id,
+                    "jf_name": jf_name,
+                    "email": pending_email,
+                    "jfa_synced": synced,
+                },
+            )
+            suffix = " [jfa-go synced]" if synced else ""
+            self.ntfy._publish(
+                {
+                    "title": "Cinemistou New User",
+                    "message": f"Linked (admin-approved): {jf_name} ({pending_email}, {uid}){suffix}",
+                }
+            )
+            return {
+                "ok": True,
+                "approval_id": approval_id,
+                "action": "approve",
+                "user_id": uid,
+                "jf_name": jf_name,
+                "jfa_synced": synced,
+            }
+
     def _approval_action(self, params: dict[str, Any]) -> dict[str, Any]:
         raw_token = str(params.get("token") or "").strip()
         consumed = self.db.consume_approval_token(raw_token)
         if not consumed:
+            onb = self.db.consume_onboarding_approval_token(raw_token, now=self.now_fn())
+            if onb:
+                return self._handle_onboarding_approval(onb)
             return {"ok": False, "error": "invalid_or_expired"}
         req_id = int(consumed["request_id"])
         req = self.db.get_request(req_id)
@@ -1573,6 +1822,17 @@ class ReqService:
         sess = self.db.get_onboarding_session(uid)
         low = text.lower()
         if low in ("recommencer", "reset", "annuler"):
+            matched_jf = str((sess or {}).get("matched_jf_id") or "").strip()
+            if matched_jf:
+                with self._get_jf_lock(matched_jf):
+                    cancelled = self.db.cancel_pending_onboarding_approvals(uid, now=now)
+            else:
+                cancelled = self.db.cancel_pending_onboarding_approvals(uid, now=now)
+            if not cancelled:
+                return {
+                    "verified": False,
+                    "reply": "Ta demande est en cours de validation par Thomas, patiente quelques secondes !",
+                }
             self.db.reset_onboarding_state_preserving_limits(uid, state="awaiting_email", now=now)
             return {
                 "verified": False,
@@ -1580,6 +1840,28 @@ class ReqService:
             }
 
         state = str((sess or {}).get("state") or "new")
+        if state == "awaiting_admin_approval":
+            latest = self.db.get_latest_onboarding_approval(uid)
+            if (
+                latest is None
+                or latest["status"] not in ("pending", "processing")
+                or (latest["status"] == "pending" and int(latest.get("expires_at") or 0) <= now)
+            ):
+                self.db.cancel_pending_onboarding_approvals(uid, now=now)
+                self.db.reset_onboarding_state_preserving_limits(uid, state="awaiting_email", now=now)
+                return {
+                    "verified": False,
+                    "reply": "Ta demande de validation auprès de Thomas a expiré. Quelle est ton adresse e-mail Cinemistou pour recommencer ?",
+                }
+            pending_email = str((sess or {}).get("pending_email") or "").strip().lower()
+            jf_name = str((sess or {}).get("matched_jf_name") or "").strip()
+            return {
+                "verified": False,
+                "reply": (
+                    f"Ta demande de liaison pour *{jf_name}* ({pending_email}) est en attente de validation par Thomas. "
+                    "Je te préviens dès qu'il a confirmé (ou envoie « annuler » pour recommencer)."
+                ),
+            }
         if sess is None or state == "new":
             self.db.upsert_onboarding_session(uid, now=now, state="awaiting_email")
             return {
@@ -1873,21 +2155,103 @@ class ReqService:
                     "reply": "Ce compte Cinemistou vient déjà d'être lié à un autre numéro WhatsApp. Vois avec Thomas si besoin.",
                 }
 
-            synced = False
             if needs_upd:
                 try:
-                    synced = bool(self.jfa.set_user_email(jf_id, pending_email))
+                    users = self.jfa.list_users()
                 except Exception as exc:
-                    print(f"onboarding jfa set_user_email error: {exc}", file=sys.stderr)
-                    synced = False
-                if not synced:
-                    self.ntfy.notify_alert(
-                        "Cinemistou jfa-go Email Sync Failed",
-                        f"{jf_name} ({pending_email}): email sync failed after OTP verification.",
-                    )
+                    print(f"onboarding otp jfa list_users error: {exc}", file=sys.stderr)
+                    return {
+                        "verified": False,
+                        "reply": "Désolé, je n'arrive pas à contacter Cinemistou pour le moment. Réessaie dans quelques minutes.",
+                    }
+                live_match = next((u for u in users if str(u.get("id") or "") == jf_id), None)
+                live_email = str((live_match or {}).get("email") or "").strip().lower()
+                if not live_match or live_match.get("disabled"):
+                    self.db.reset_onboarding_state_preserving_limits(uid, state="awaiting_email", now=now)
+                    return {
+                        "verified": False,
+                        "reply": "Ce compte Cinemistou n'est plus disponible. Vois directement avec Thomas si besoin.",
+                    }
+                if live_match.get("admin"):
+                    self.db.reset_onboarding_state_preserving_limits(uid, state="awaiting_email", now=now)
+                    return {
+                        "verified": False,
+                        "reply": "Pour un compte administrateur, demande à Thomas de lier ton numéro directement.",
+                    }
+                if live_email:
+                    self.db.reset_onboarding_state_preserving_limits(uid, state="awaiting_email", now=now)
+                    return {
+                        "verified": False,
+                        "reply": (
+                            f"Ce compte a déjà une adresse e-mail enregistrée ({mask_email(live_email)}). "
+                            "Envoie « recommencer » pour utiliser cette adresse e-mail, ou vois avec Thomas."
+                        ),
+                    }
+                base = self.secrets.bot_public_base_url()
+                approval_id, approve_tok, deny_tok = self.db.create_onboarding_approval(
+                    user_id=uid,
+                    jf_id=jf_id,
+                    jf_name=jf_name,
+                    pending_email=pending_email,
+                    now=now,
+                )
+                sent = self.ntfy.notify_onboarding_approval(
+                    jf_name,
+                    uid,
+                    pending_email,
+                    f"{base}/admin/action/{approve_tok}",
+                    f"{base}/admin/action/{deny_tok}",
+                )
+                if not sent:
+                    self.db.cancel_pending_onboarding_approvals(uid, now=now)
+                    return {
+                        "verified": False,
+                        "reply": "Désolé, je n'arrive pas à prévenir Thomas pour le moment. Réessaie dans quelques minutes.",
+                    }
+                self.db.upsert_onboarding_session(
+                    uid,
+                    now=now,
+                    state="awaiting_admin_approval",
+                    otp_hash=None,
+                    otp_expires_at=None,
+                    otp_attempts=0,
+                )
+                self.db.audit(
+                    "onboarding",
+                    "legacy_awaiting_admin_approval",
+                    {
+                        "approval_id": approval_id,
+                        "user_id": uid,
+                        "jf_id": jf_id,
+                        "jf_name": jf_name,
+                        "email": pending_email,
+                    },
+                )
+                return {
+                    "verified": False,
+                    "reply": (
+                        f"Merci ! Ton adresse {pending_email} est vérifiée. "
+                        f"Comme ton ancien compte Cinemistou (*{jf_name}*) n'avait pas encore d'e-mail, "
+                        "j'ai envoyé une demande de validation à Thomas. Je te préviens dès qu'il a confirmé !"
+                    ),
+                }
 
-            self.db.add_user(uid, jf_name, channel="wa", jellyfin_user_id=jf_id, email=pending_email)
-            self.db.delete_onboarding_session(uid)
+            with self._get_jf_lock(jf_id):
+                if self.db.get_user_by_jellyfin_id(jf_id):
+                    self.db.reset_onboarding_state_preserving_limits(uid, state="awaiting_email", now=now)
+                    return {
+                        "verified": False,
+                        "reply": "Ce compte Cinemistou vient déjà d'être lié à un autre numéro WhatsApp. Vois avec Thomas si besoin.",
+                    }
+                try:
+                    self.db.add_user(uid, jf_name, channel="wa", jellyfin_user_id=jf_id, email=pending_email)
+                except sqlite3.IntegrityError:
+                    self.db.reset_onboarding_state_preserving_limits(uid, state="awaiting_email", now=now)
+                    return {
+                        "verified": False,
+                        "reply": "Ce compte Cinemistou vient déjà d'être lié à un autre numéro WhatsApp. Vois avec Thomas si besoin.",
+                    }
+                self.db.delete_onboarding_session(uid)
             self.db.audit(
                 "onboarding",
                 "user_verified",
@@ -1896,14 +2260,13 @@ class ReqService:
                     "jf_id": jf_id,
                     "jf_name": jf_name,
                     "email": pending_email,
-                    "jfa_synced": synced,
+                    "jfa_synced": False,
                 },
             )
-            suffix = " [jfa-go synced]" if synced else ""
             self.ntfy._publish(
                 {
                     "title": "Cinemistou New User",
-                    "message": f"Linked: {jf_name} ({pending_email}, {uid}){suffix}",
+                    "message": f"Linked: {jf_name} ({pending_email}, {uid})",
                 }
             )
             return {
