@@ -1,0 +1,55 @@
+# Executed as garage:garage by garage-auto-provision.service after garage.service starts.
+# Connects to bootstrap peers (when not vps-8karm) and stages capacity/zone ONLY if this
+# node is neither assigned in the current layout nor already staged.
+
+: "${GARAGE_HOSTNAME:?GARAGE_HOSTNAME must be set}"
+: "${GARAGE_CAPACITY:?GARAGE_CAPACITY must be set}"
+: "${GARAGE_ZONE:?GARAGE_ZONE must be set}"
+: "${BOOTSTRAP_PEERS_FILE:?BOOTSTRAP_PEERS_FILE must be set}"
+
+LOCAL_NODE_ID=""
+for _ in $(seq 1 30); do
+  if id_out="$(garage node id 2>/dev/null)"; then
+    candidate="$(printf '%s\n' "$id_out" | head -n 1 | cut -d@ -f1)"
+    if [[ "$candidate" =~ ^[0-9a-f]{64}$ ]]; then
+      LOCAL_NODE_ID="$candidate"
+      break
+    fi
+  fi
+  sleep 2
+done
+
+if [[ -z "$LOCAL_NODE_ID" ]]; then
+  echo "Timed out waiting for valid Garage node ID on $GARAGE_HOSTNAME" >&2
+  exit 1
+fi
+
+if [[ "$GARAGE_HOSTNAME" != "vps-8karm" && -r "$BOOTSTRAP_PEERS_FILE" ]]; then
+  mapfile -t peers < <(grep -v '^[[:space:]]*$' "$BOOTSTRAP_PEERS_FILE" || true)
+  if (( ${#peers[@]} > 0 )); then
+    garage node connect "${peers[@]}" || true
+  fi
+
+  for _ in $(seq 1 5); do
+    if layout_check="$(garage json-api GetClusterLayout 2>/dev/null)" && \
+      jq -e '.version > 0' >/dev/null 2>&1 <<<"$layout_check"; then
+      break
+    fi
+    sleep 3
+  done
+fi
+
+LAYOUT_JSON="$(garage json-api GetClusterLayout)"
+jq -e 'has("roles") and has("stagedRoleChanges")' >/dev/null <<<"$LAYOUT_JSON"
+
+if jq -e --arg id "$LOCAL_NODE_ID" 'any(.roles[]?; .id == $id)' >/dev/null <<<"$LAYOUT_JSON"; then
+  echo "Node $LOCAL_NODE_ID ($GARAGE_HOSTNAME) already assigned in current layout; skipping staging"
+  exit 0
+fi
+
+if jq -e --arg id "$LOCAL_NODE_ID" 'any(.stagedRoleChanges[]?; .id == $id)' >/dev/null <<<"$LAYOUT_JSON"; then
+  echo "Node $LOCAL_NODE_ID ($GARAGE_HOSTNAME) already has staged layout changes; skipping staging"
+  exit 0
+fi
+
+garage layout assign -c "$GARAGE_CAPACITY" -z "$GARAGE_ZONE" "$LOCAL_NODE_ID"

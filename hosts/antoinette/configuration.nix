@@ -17,6 +17,7 @@
 
   system.stateVersion = "26.05";
   garageAutoCapacity = "350G";
+  garageAutoZone = "home";
   boot = {
     loader.timeout = 5;
     loader.systemd-boot.enable = true;

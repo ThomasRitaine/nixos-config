@@ -70,6 +70,7 @@
   };
 
   networking.hostName = "phoenix86";
+  garageAutoZone = "home";
   networking.networkmanager.enable = true;
   networking.networkmanager.ethernet.macAddress = "8c:3b:4a:68:f9:d4";
 

@@ -24,6 +24,7 @@
   ];
 
   system.stateVersion = "24.11";
+  garageAutoZone = lib.mkDefault "oracle";
 
   boot = {
     loader = {

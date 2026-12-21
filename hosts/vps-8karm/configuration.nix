@@ -39,6 +39,7 @@
   ];
 
   garageAutoCapacity = "1.2T";
+  garageAutoZone = "netcup";
 
   # Netcup virtio-blk defaults to 8192 KB readahead (64x Linux's 128 KB default),
   # causing 10-14x random-read amplification across qBittorrent, Garage, and DBs.

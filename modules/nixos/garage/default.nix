@@ -18,12 +18,28 @@ let
     ];
     text = builtins.readFile ./migrate-ownership.sh;
   };
+  garageAutoProvision = pkgs.writeShellApplication {
+    name = "garage-auto-provision";
+    runtimeInputs = [
+      pkgs.coreutils
+      pkgs.gnugrep
+      pkgs.jq
+      config.services.garage.package
+    ];
+    text = builtins.readFile ./auto-provision.sh;
+  };
 in
 {
   options.garageAutoCapacity = lib.mkOption {
     type = lib.types.str;
     default = "175G";
     description = "Default capacity assigned to Garage nodes by the auto-provision script.";
+  };
+
+  options.garageAutoZone = lib.mkOption {
+    type = lib.types.str;
+    default = "default";
+    description = "Default zone assigned to unassigned Garage nodes by the auto-provision script.";
   };
 
   config = {
@@ -108,36 +124,25 @@ in
       ];
     };
 
-    # Automatically register the node to the cluster
+    # Automatically register the node to the cluster when unassigned
     systemd.services.garage-auto-provision = {
       description = "Garage Capacity Assignment";
       wantedBy = [ "multi-user.target" ];
       after = [ "garage.service" ];
       requires = [ "garage.service" ];
-      path = [
-        pkgs.gawk
-        pkgs.gnugrep
-        config.services.garage.package
-      ];
+      environment = {
+        GARAGE_HOSTNAME = config.networking.hostName;
+        GARAGE_CAPACITY = config.garageAutoCapacity;
+        GARAGE_ZONE = config.garageAutoZone;
+        BOOTSTRAP_PEERS_FILE = config.age.secrets.garage-bootstrap-peers.path;
+      };
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;
+        User = "garage";
+        Group = "garage";
+        ExecStart = "${garageAutoProvision}/bin/garage-auto-provision";
       };
-      script = ''
-        GARAGE_BIN="${config.services.garage.package}/bin/garage"
-        sleep 10
-
-        if [ "${config.networking.hostName}" != "vps-8karm" ]; then
-          $GARAGE_BIN node connect $(cat ${config.age.secrets.garage-bootstrap-peers.path}) || true
-        fi
-
-        LOCAL_NODE_ID=$($GARAGE_BIN status | grep "${config.networking.hostName}" | awk '{print $1}')
-
-        if [ -n "$LOCAL_NODE_ID" ]; then
-          # Stage the defined capacity limit and assign a default zone
-          $GARAGE_BIN layout assign -c ${config.garageAutoCapacity} -z default "$LOCAL_NODE_ID" || true
-        fi
-      '';
     };
 
     # RPC (3901) and Admin/Metrics (3903) traverse tailscale0 (trustedInterfaces).
