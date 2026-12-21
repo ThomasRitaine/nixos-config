@@ -451,6 +451,11 @@ class TestLiveTvServiceAndCli(unittest.TestCase):
             status="downloading",
             candidate={},
         )
+        self.jf.find_requested_item.side_effect = lambda mtype, eid, **_kw: (
+            {"id": "jf-avatar", "name": "Avatar", "cinemistou_url": "https://cinemistou.com/web/#/details?id=jf-avatar&serverId=srv1", "item_type": "Movie"}
+            if str(eid) == "19995"
+            else None
+        )
         statuses = {s["id"]: s for s in self.svc._status({"requester_id": "+33611112222"})}
         self.assertEqual(statuses[r_ready["id"]]["cinemistou_url"], "https://cinemistou.com/web/#/details?id=jf-avatar&serverId=srv1")
         self.assertEqual(statuses[r_dl["id"]]["cinemistou_url"], "")
@@ -543,9 +548,10 @@ class TestLiveTvServiceAndCli(unittest.TestCase):
             status="ready",
             candidate={},
         )
-        self.jf.find_by_provider_id.reset_mock()
+        self.jf.find_requested_item.reset_mock()
+        self.jf.find_requested_item.side_effect = RuntimeError("jf timeout")
         st_err = self.svc._status({"requester_id": "+33611112222"})
-        self.assertEqual(self.jf.find_by_provider_id.call_count, 1)
+        self.assertEqual(self.jf.find_requested_item.call_count, 1)
         self.assertTrue(all(s["cinemistou_url"] == "" for s in st_err))
 
     def test_req_cli_tv_commands_dispatch(self) -> None:

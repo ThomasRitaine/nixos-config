@@ -10,6 +10,8 @@ let
   agyPkg = inputs.antigravity-nix.packages.${pkgs.stdenv.hostPlatform.system}.google-antigravity-cli;
   channelSecretFile = ../../../secrets/servers/vps-8karm/cinemistou-bot-channel.env.age;
   hasChannelSecret = builtins.pathExists channelSecretFile;
+  jellyfinSecretFile = ../../../secrets/servers/vps-8karm/cinemistou-bot-jellyfin.env.age;
+  hasJellyfinSecret = builtins.pathExists jellyfinSecretFile;
 
   botSrc = pkgs.runCommandLocal "cinemistou-bot-src" { } ''
     mkdir -p "$out/adapters"
@@ -101,14 +103,23 @@ in
 
   environment.systemPackages = [ cinemistouReqCli ];
 
-  age.secrets = lib.optionalAttrs hasChannelSecret {
-    cinemistou-bot-channel = {
-      file = channelSecretFile;
-      owner = "cinemistou-bot";
-      group = "cinemistou-bot";
-      mode = "0400";
+  age.secrets =
+    lib.optionalAttrs hasChannelSecret {
+      cinemistou-bot-channel = {
+        file = channelSecretFile;
+        owner = "cinemistou-bot";
+        group = "cinemistou-bot";
+        mode = "0400";
+      };
+    }
+    // lib.optionalAttrs hasJellyfinSecret {
+      cinemistou-bot-jellyfin = {
+        file = jellyfinSecretFile;
+        owner = "app-manager";
+        group = "cinemistou-req";
+        mode = "0400";
+      };
     };
-  };
 
   environment.etc."traefik/dynamic/cinemistou-bot.yml".source = ./traefik-route.yml;
 
@@ -156,7 +167,9 @@ in
         "CINEMISTOU_DB_PATH=/home/app-manager/applications/cinemistou/req-bot/state.db"
         "BOT_PUBLIC_BASE_URL=https://bot.cinemistou.com"
       ];
-      EnvironmentFile = [ "-/home/app-manager/applications/cinemistou/req-bot/env" ];
+      EnvironmentFile =
+        [ "-/home/app-manager/applications/cinemistou/req-bot/env" ]
+        ++ lib.optionals hasJellyfinSecret [ config.age.secrets.cinemistou-bot-jellyfin.path ];
       ExecStart = "${pkgs.python3}/bin/python3 ${botSrc}/reqd.py";
       Restart = "always";
       RestartSec = 3;
@@ -189,7 +202,9 @@ in
         "CINEMISTOU_MEDIA_BIN=/run/current-system/sw/bin/cinemistou-media"
         "BOT_PUBLIC_BASE_URL=https://bot.cinemistou.com"
       ];
-      EnvironmentFile = [ "-/home/app-manager/applications/cinemistou/req-bot/env" ];
+      EnvironmentFile =
+        [ "-/home/app-manager/applications/cinemistou/req-bot/env" ]
+        ++ lib.optionals hasJellyfinSecret [ config.age.secrets.cinemistou-bot-jellyfin.path ];
       ExecStart = "${pkgs.python3}/bin/python3 ${botSrc}/worker.py";
       ExecStopPost = "${restoreFahScript}";
       Restart = "always";

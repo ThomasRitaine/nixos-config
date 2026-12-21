@@ -49,6 +49,9 @@ FAH_MARKER = Path("/home/app-manager/applications/cinemistou/req-bot/.fah-paused
 DEFAULT_MEDIA_BIN = "/run/current-system/sw/bin/cinemistou-media"
 STALLED_TIMEOUT_SEC = 45 * 60
 MISSING_TORRENT_TIMEOUT_SEC = 15 * 60
+JELLYFIN_POLL_MAX_ATTEMPTS = 24
+JELLYFIN_POLL_INTERVAL_SEC = 10.0
+JELLYFIN_RENOTIFY_ATTEMPT = 12
 MAX_RETRIES = 2
 MIN_VIDEO_BYTES = 15 * 1024 * 1024
 VIDEO_EXTS = frozenset({".mkv", ".mp4", ".m4v", ".avi"})
@@ -362,7 +365,9 @@ class MediaWorker:
         self.radarr = radarr or RadarrClient(self.resolver, self.secrets)
         self.sonarr = sonarr or SonarrClient(self.resolver, self.secrets)
         self.bazarr = bazarr or BazarrClient(self.resolver, self.secrets)
-        self.jellyfin = jellyfin or JellyfinClient(self.resolver, self.secrets)
+        self.jellyfin = jellyfin or JellyfinClient(
+            self.resolver, self.secrets, device_id="cinemistou-worker"
+        )
         self.qbt = qbt or QBittorrentClient()
         self.ntfy = ntfy or NtfyClient(self.resolver, self.secrets)
         self.fah = fah or FoldingAtHomeController()
@@ -783,6 +788,7 @@ class MediaWorker:
 
         stopped_fah = False
         wrote_marker = False
+        ingest_started_at = time.time()
         try:
             if needs_slow:
                 try:
@@ -832,32 +838,108 @@ class MediaWorker:
             except Exception as exc:
                 print(f"worker post-import sync error req-{req_id}: {exc}", file=sys.stderr)
         watch_url = ""
+        target_ep_raw = target.get("episode_number")
+        target_ep = int(target_ep_raw) if target_ep_raw is not None else None
+        req_season_raw = req.get("season_number")
+        req_season = int(req_season_raw) if req_season_raw is not None else None
+
+        expected_filenames: set[str] = set()
+        dest_s3_dir = self.media_s3 / category / dest_rel
+        if dest_s3_dir.is_dir():
+            try:
+                for root_dir, _, fnames in os.walk(dest_s3_dir):
+                    for fname in fnames:
+                        p = Path(root_dir) / fname
+                        if p.suffix.lower() not in (".mp4", ".mkv"):
+                            continue
+                        try:
+                            if p.stat().st_mtime >= ingest_started_at - 5.0:
+                                expected_filenames.add(fname)
+                        except OSError:
+                            continue
+            except OSError:
+                pass
+
+        jf_configured = False
         try:
-            self.jellyfin.refresh_library()
-            if self.jellyfin.is_configured() and req.get("external_id"):
-                provider = "Tmdb" if req["media_type"] == "movie" else "Tvdb"
-                for attempt in range(4):
-                    if attempt > 0:
-                        self.jellyfin_poll_sleep_fn(5.0)
-                    jf_hit = self.jellyfin.find_by_provider_id(
-                        str(req["media_type"]),
-                        provider,
+            jf_configured = bool(self.jellyfin.is_configured() and req.get("external_id"))
+        except Exception as exc:
+            print(f"worker jellyfin config check error req-{req_id}: {exc}", file=sys.stderr)
+
+        polls_done = 0
+        last_exc: Exception | None = None
+        if jf_configured:
+            if req["media_type"] == "movie":
+                update_paths = [f"/media/movies/{dest_rel}"]
+            else:
+                existing_series = None
+                try:
+                    existing_series = self.jellyfin.find_by_provider_id(
+                        "series",
+                        "Tvdb",
                         str(req["external_id"]),
-                        force_refresh=True,
+                        force_refresh=False,
                         include_episode_streams=False,
                     )
-                    if jf_hit and jf_hit.get("cinemistou_url"):
-                        watch_url = str(jf_hit["cinemistou_url"])
-                        break
-        except Exception:
-            pass
+                except Exception:
+                    existing_series = None
+                if existing_series and "/" in dest_rel:
+                    update_paths = [f"/media/series/{dest_rel}"]
+                else:
+                    update_paths = [f"/media/series/{dest_rel.split('/', 1)[0]}"]
+
+            initial_update_type = "Modified" if target.get("replace_existing") else "Created"
+            try:
+                self.jellyfin.notify_media_updated(update_paths, update_type=initial_update_type)
+            except Exception as exc:
+                last_exc = exc
+                print(f"worker jellyfin notify error req-{req_id}: {exc}", file=sys.stderr)
+
+            for attempt in range(JELLYFIN_POLL_MAX_ATTEMPTS):
+                if attempt > 0:
+                    self.jellyfin_poll_sleep_fn(JELLYFIN_POLL_INTERVAL_SEC)
+                if attempt == JELLYFIN_RENOTIFY_ATTEMPT:
+                    try:
+                        self.jellyfin.notify_media_updated(update_paths, update_type="Modified")
+                    except Exception as exc:
+                        last_exc = exc
+                        print(f"worker jellyfin renotify error req-{req_id}: {exc}", file=sys.stderr)
+                polls_done = attempt + 1
+                try:
+                    jf_hit = self.jellyfin.find_requested_item(
+                        str(req["media_type"]),
+                        str(req["external_id"]),
+                        season_number=req_season,
+                        episode_number=target_ep,
+                        expected_filenames=expected_filenames or None,
+                        force_refresh=True,
+                    )
+                except Exception as exc:
+                    last_exc = exc
+                    print(f"worker jellyfin poll error req-{req_id} attempt={polls_done}: {exc}", file=sys.stderr)
+                    continue
+                if jf_hit and jf_hit.get("cinemistou_url"):
+                    watch_url = str(jf_hit["cinemistou_url"])
+                    break
+        yr = f" ({req['year']})" if req.get("year") else ""
         if not watch_url:
+            if jf_configured:
+                err_suffix = f", last_err={last_exc}" if last_exc is not None else ""
+                self.ntfy.notify_alert(
+                    "Cinemistou Jellyfin Index Timeout",
+                    f"{req['title']}{yr} (req-{req_id}): not indexed after {polls_done} polls (dest={dest_rel}{err_suffix})",
+                )
             watch_url = self.secrets.cinemistou_public_url()
 
         elapsed = format_elapsed(self.now_fn() - int(req.get("created_at") or self.now_fn()))
         self.db.update_request(req_id, status="ready", error="")
-        yr = f" ({req['year']})" if req.get("year") else ""
         lang_label = str(cand.get("audio_class") or req.get("requested_lang") or "original")
+        if req["media_type"] == "series" and req_season is not None and target_ep is not None:
+            ready_label = f"{req['title']}{yr} S{req_season:02d}E{target_ep:02d}"
+        elif req["media_type"] == "series" and req_season is not None:
+            ready_label = f"{req['title']}{yr} — Saison {req_season}"
+        else:
+            ready_label = f"{req['title']}{yr}"
         subs = req.get("subscribers") or []
         names: list[str] = []
         for sub in subs:
@@ -865,7 +947,7 @@ class MediaWorker:
             names.append(u["name"] if u else sub)
             self.db.enqueue_notification(
                 sub,
-                f"{req['title']}{yr} est disponible sur Cinemistou ! [{lang_label}]\n{watch_url}",
+                f"{ready_label} est disponible sur Cinemistou ! [{lang_label}]\n{watch_url}",
                 request_id=req_id,
                 kind="ready",
             )

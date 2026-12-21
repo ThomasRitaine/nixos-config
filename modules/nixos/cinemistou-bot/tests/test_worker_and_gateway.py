@@ -961,6 +961,8 @@ class TestWorkerAndHRInvariant(unittest.TestCase):
                 sonarr.get_releases(12)
 
     def test_worker_ready_notification_includes_direct_link_or_home_fallback(self) -> None:
+        from worker import JELLYFIN_POLL_MAX_ATTEMPTS, JELLYFIN_RENOTIFY_ATTEMPT
+
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             dl_dir = root / "completed" / "cinemistou-bot"
@@ -1000,20 +1002,17 @@ class TestWorkerAndHRInvariant(unittest.TestCase):
 
                 jf = mock.Mock()
                 jf.is_configured.return_value = True
-                jf.find_by_provider_id.side_effect = [
-                    None,
+                jf.find_requested_item.side_effect = [
+                    RuntimeError("transient 502"),
                     {"cinemistou_url": "https://cinemistou.com/web/#/details?id=jf-dune&serverId=srv1"},
-                    None,
-                    None,
-                    None,
-                    None,
-                ]
+                ] + [None] * JELLYFIN_POLL_MAX_ATTEMPTS
+                ntfy = mock.Mock()
                 secrets = SecretLoader(root)
                 worker = MediaWorker(
                     db=db,
                     secrets=secrets,
                     jellyfin=jf,
-                    ntfy=mock.Mock(),
+                    ntfy=ntfy,
                     downloads_bot=dl_dir,
                     fah_marker=root / ".fah-paused",
                     probe_fn=lambda _p: {"audio_langs": {"eng", "fra"}, "track_count": 2, "needs_transcode": False},
@@ -1030,6 +1029,20 @@ class TestWorkerAndHRInvariant(unittest.TestCase):
                 }
                 worker._process_completed(r1, torrent)
                 worker._process_completed(r2, torrent)
+
+                jf.refresh_library.assert_not_called()
+                self.assertEqual(
+                    jf.notify_media_updated.call_args_list,
+                    [
+                        mock.call(["/media/movies/Dune (2021)"], update_type="Created"),
+                        mock.call(["/media/movies/Pending (2024)"], update_type="Created"),
+                        mock.call(["/media/movies/Pending (2024)"], update_type="Modified"),
+                    ],
+                )
+                self.assertEqual(JELLYFIN_RENOTIFY_ATTEMPT, 12)
+                self.assertEqual(jf.find_requested_item.call_count, 2 + JELLYFIN_POLL_MAX_ATTEMPTS)
+                ntfy.notify_alert.assert_called_once()
+                self.assertEqual(ntfy.notify_alert.call_args.args[0], "Cinemistou Jellyfin Index Timeout")
 
                 notifs = {n["request_id"]: n["message_text"] for n in db.list_pending_notifications(limit=10)}
                 self.assertIn("https://cinemistou.com/web/#/details?id=jf-dune&serverId=srv1", notifs[r1["id"]])
@@ -1539,6 +1552,308 @@ class TestWorkerAndHRInvariant(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     client.fetch_torrent_or_magnet("http://prowlarr:9696/1/download")
         err.close()
+
+    def test_jellyfin_api_key_device_id_and_notify_media_updated(self) -> None:
+        from clients import JellyfinClient
+
+        resolver = mock.Mock()
+        resolver.get_ip.return_value = "172.18.0.10"
+        secrets = mock.Mock()
+        secrets.jellyfin_key.return_value = "jf-static-key-123"
+        secrets.cinemistou_public_url.return_value = "https://cinemistou.com"
+
+        client = JellyfinClient(resolver, secrets, device_id="cinemistou-worker")
+        self.assertIn('DeviceId="cinemistou-worker"', client._client_auth_header())
+
+        calls: list[tuple[str, str, dict, object]] = []
+
+        def fake_http(url: str, *, method: str = "GET", headers=None, payload=None, timeout=20.0):
+            calls.append((url, method, dict(headers or {}), payload))
+            return None
+
+        with mock.patch("clients._http_json", side_effect=fake_http):
+            client.notify_media_updated(
+                ["/media/movies/The Sadness (2021)", "", "/media/movies/The Sadness (2021)"],
+                update_type="Created",
+            )
+
+        self.assertEqual(len(calls), 1)
+        url, method, headers, payload = calls[0]
+        self.assertEqual(url, "http://172.18.0.10:8096/Library/Media/Updated")
+        self.assertEqual(method, "POST")
+        self.assertIn('Token="jf-static-key-123"', headers["Authorization"])
+        self.assertIn('DeviceId="cinemistou-worker"', headers["Authorization"])
+        self.assertEqual(payload, {"Updates": [{"Path": "/media/movies/The Sadness (2021)", "UpdateType": "Created"}]})
+
+    def test_jellyfin_find_requested_item_variants_and_filename_filter(self) -> None:
+        from clients import JellyfinClient
+
+        resolver = mock.Mock()
+        resolver.get_ip.return_value = "172.18.0.10"
+        secrets = mock.Mock()
+        secrets.jellyfin_key.return_value = "jf-key"
+        secrets.cinemistou_public_url.return_value = "https://cinemistou.com"
+        client = JellyfinClient(resolver, secrets, device_id="cinemistou-worker")
+        client._server_id = "srv1"
+        client._server_id_expiry = time.monotonic() + 3600
+
+        def fake_http(url: str, **_kw):
+            if "IncludeItemTypes=Movie,Series" in url:
+                return {
+                    "Items": [
+                        {
+                            "Id": "mov1",
+                            "Name": "The Sadness",
+                            "Type": "Movie",
+                            "ProviderIds": {"Tmdb": "776797"},
+                            "Path": "/media/movies/The Sadness (2021)/The.Sadness.2021.mp4",
+                            "MediaSources": [],
+                        },
+                        {
+                            "Id": "ser1",
+                            "Name": "Dexter",
+                            "Type": "Series",
+                            "ProviderIds": {"Tvdb": "79349"},
+                            "MediaSources": [],
+                        },
+                    ]
+                }
+            if "IncludeItemTypes=Episode" in url and "IndexNumber=5" in url:
+                return {
+                    "Items": [
+                        {
+                            "Id": "ep5-virt",
+                            "Name": "Virtual",
+                            "ParentIndexNumber": 2,
+                            "IndexNumber": 5,
+                            "LocationType": "Virtual",
+                            "Path": "/media/series/Dexter/Season 2/new.mp4",
+                        },
+                        {
+                            "Id": "ep5-real",
+                            "Name": "The Dark Defender",
+                            "ParentIndexNumber": 2,
+                            "IndexNumber": 5,
+                            "LocationType": "FileSystem",
+                            "Path": "/media/series/Dexter/Season 2/Dexter.S02E05.MULTI.mp4",
+                            "MediaSources": [],
+                        },
+                    ]
+                }
+            if "IncludeItemTypes=Episode" in url and "ParentIndexNumber=2" in url:
+                return {
+                    "Items": [
+                        {
+                            "Id": "ep1",
+                            "ParentIndexNumber": 2,
+                            "IndexNumber": 1,
+                            "LocationType": "FileSystem",
+                            "Path": "/media/series/Dexter/Season 2/Dexter.S02E01.mp4",
+                            "MediaSources": [],
+                        }
+                    ]
+                }
+            if "IncludeItemTypes=Season" in url and "IndexNumber=2" in url:
+                return {
+                    "Items": [
+                        {"Id": "s2", "Name": "Season 2", "IndexNumber": 2, "LocationType": "FileSystem"}
+                    ]
+                }
+            if "IncludeItemTypes=Episode" in url:
+                return {
+                    "Items": [
+                        {
+                            "Id": "ep-any",
+                            "LocationType": "FileSystem",
+                            "Path": "/media/series/Dexter/Season 1/Dexter.S01E01.mp4",
+                            "MediaSources": [],
+                        }
+                    ]
+                }
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with mock.patch("clients._http_json", side_effect=fake_http):
+            mov = client.find_requested_item("movie", 776797, expected_filenames={"The.Sadness.2021.mp4"})
+            self.assertEqual(mov["item_type"], "Movie")
+            self.assertEqual(mov["cinemistou_url"], "https://cinemistou.com/web/#/details?id=mov1&serverId=srv1")
+            self.assertIsNone(client.find_requested_item("movie", 776797, expected_filenames={"other.mp4"}))
+
+            ep = client.find_requested_item(
+                "series", 79349, season_number=2, episode_number=5, expected_filenames={"Dexter.S02E05.MULTI.mp4"}
+            )
+            self.assertEqual(ep["item_type"], "Episode")
+            self.assertEqual(ep["id"], "ep5-real")
+            self.assertIsNone(
+                client.find_requested_item(
+                    "series", 79349, season_number=2, episode_number=5, expected_filenames={"old.mkv"}
+                )
+            )
+
+            season = client.find_requested_item("series", 79349, season_number=2)
+            self.assertEqual(season["item_type"], "Season")
+            self.assertEqual(season["id"], "s2")
+            self.assertEqual(season["cinemistou_url"], "https://cinemistou.com/web/#/details?id=s2&serverId=srv1")
+
+            series = client.find_requested_item("series", 79349)
+            self.assertEqual(series["item_type"], "Series")
+            self.assertEqual(series["id"], "ser1")
+
+    def test_worker_series_targeted_paths_and_ready_labels(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            dl_dir = root / "dl"
+            dl_dir.mkdir()
+            (dl_dir / "Show.S02E05.mkv").write_bytes(b"0" * (16 * 1024 * 1024))
+            s3 = root / "media-s3"
+            (s3 / "series" / "Existing" / "Season 2").mkdir(parents=True)
+            (s3 / "series" / "Fresh" / "Season 1").mkdir(parents=True)
+
+            db = StateDB(root / "state.db")
+            try:
+                db.add_user("+33611112222", "Thomas", "wa")
+                r_ep = db.create_request(
+                    requester_id="+33611112222",
+                    media_type="series",
+                    external_id=101,
+                    arr_id=1,
+                    title="Existing",
+                    year=2020,
+                    original_lang="eng",
+                    requested_lang="original",
+                    season_number=2,
+                    status="downloading",
+                    candidate={"size_gb": 1.0, "audio_class": "original", "_target": {"episode_number": 5}},
+                )
+                r_new = db.create_request(
+                    requester_id="+33611112222",
+                    media_type="series",
+                    external_id=202,
+                    arr_id=2,
+                    title="Fresh",
+                    year=2025,
+                    original_lang="eng",
+                    requested_lang="original",
+                    season_number=1,
+                    status="downloading",
+                    candidate={"size_gb": 4.0, "audio_class": "original"},
+                )
+
+                sonarr = mock.Mock()
+                sonarr.get_series.side_effect = lambda sid: {
+                    1: {"path": "/media/series/Existing"},
+                    2: {"path": "/media/series/Fresh"},
+                }[sid]
+                sonarr.rescan_series.return_value = {}
+                jf = mock.Mock()
+                jf.is_configured.return_value = True
+                jf.find_by_provider_id.side_effect = lambda _mt, _p, eid, **_kw: (
+                    {"id": "jf-existing"} if eid == "101" else None
+                )
+                jf.find_requested_item.side_effect = [
+                    {"cinemistou_url": "https://cinemistou.com/web/#/details?id=ep5&serverId=srv1"},
+                    {"cinemistou_url": "https://cinemistou.com/web/#/details?id=s1&serverId=srv1"},
+                ]
+                worker = MediaWorker(
+                    db=db,
+                    sonarr=sonarr,
+                    bazarr=mock.Mock(),
+                    jellyfin=jf,
+                    ntfy=mock.Mock(),
+                    downloads_bot=dl_dir,
+                    media_s3=s3,
+                    fah_marker=root / ".fah-paused",
+                    probe_fn=lambda _p: {"audio_langs": {"eng"}, "track_count": 1, "needs_transcode": False},
+                    ingest_runner=lambda _cmd: (0, "ok"),
+                    jellyfin_poll_sleep_fn=lambda _s: None,
+                )
+                torrent = {
+                    "hash": "t1",
+                    "name": "Show.S02E05.mkv",
+                    "content_path": "/downloads/completed/cinemistou-bot/Show.S02E05.mkv",
+                    "progress": 1.0,
+                    "amount_left": 0,
+                    "downloaded": 1000,
+                }
+                worker._process_completed(r_ep, torrent)
+                worker._process_completed(r_new, torrent)
+
+                self.assertEqual(
+                    jf.notify_media_updated.call_args_list,
+                    [
+                        mock.call(["/media/series/Existing/Season 2"], update_type="Created"),
+                        mock.call(["/media/series/Fresh"], update_type="Created"),
+                    ],
+                )
+                notifs = {n["request_id"]: n["message_text"] for n in db.list_pending_notifications(limit=10)}
+                self.assertTrue(notifs[r_ep["id"]].startswith("Existing (2020) S02E05 est disponible"))
+                self.assertIn("id=ep5", notifs[r_ep["id"]])
+                self.assertTrue(notifs[r_new["id"]].startswith("Fresh (2025) — Saison 1 est disponible"))
+                self.assertIn("id=s1", notifs[r_new["id"]])
+            finally:
+                db.close()
+
+    def test_bazarr_sync_and_search_movie_skips_when_no_missing_subs(self) -> None:
+        from clients import BazarrClient
+
+        resolver = mock.Mock()
+        resolver.get_ip.return_value = "172.18.0.20"
+        secrets = mock.Mock()
+        secrets.bazarr_key.return_value = "baz-key"
+        client = BazarrClient(resolver, secrets)
+
+        with mock.patch.object(client, "_form_request") as form_mock, mock.patch.object(
+            client, "_get_json", return_value={"data": [{"radarrId": 106, "missing_subtitles": []}]}
+        ) as get_mock:
+            self.assertTrue(client.sync_and_search_movie(106))
+            get_mock.assert_called_once_with("/api/movies?radarrid%5B%5D=106")
+            actions = [c.args[2]["action"] for c in form_mock.call_args_list]
+            self.assertEqual(actions, ["sync", "scan-disk"])
+
+        with mock.patch.object(client, "_form_request") as form_mock, mock.patch.object(
+            client, "_get_json", return_value={"data": [{"radarrId": 999, "missing_subtitles": []}]}
+        ):
+            self.assertTrue(client.sync_and_search_movie(106))
+            actions = [c.args[2]["action"] for c in form_mock.call_args_list]
+            self.assertEqual(actions, ["sync", "scan-disk", "search-missing"])
+
+        with mock.patch.object(client, "_form_request") as form_mock, mock.patch.object(
+            client, "_get_json", return_value={"data": [{"radarrId": 106, "missing_subtitles": [{"code2": "fr"}]}]}
+        ):
+            self.assertTrue(client.sync_and_search_movie(106))
+            actions = [c.args[2]["action"] for c in form_mock.call_args_list]
+            self.assertEqual(actions, ["sync", "scan-disk", "search-missing"])
+
+    def test_cinemistou_media_strip_srt_font_tags(self) -> None:
+        script = BOT_DIR.parent / "cinemistou" / "cinemistou-media.sh"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            srt = Path(tmpdir) / "test.en.srt"
+            srt.write_text(
+                "1\n"
+                "00:01:53,437 --> 00:01:56,437\n"
+                '<font face="sans-serif" size="63">Morning.</font>\n\n'
+                "2\n"
+                "00:02:36,104 --> 00:02:39,354\n"
+                '<FONT\nface="sans-serif" size="63">How come <i>you</i>\n'
+                "always wake up?</FONT>\n\n"
+                "3\n"
+                "00:02:40,000 --> 00:02:42,000\n"
+                "<font>Bare</font> <fontfake>keep</fontfake> <b>bold</b>\n",
+                encoding="utf-8",
+            )
+            cmd = f'source <(sed -n "/^strip_srt_font_tags()/,/^}}/p" "{script}") && strip_srt_font_tags "{srt}"'
+            res = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, check=False)
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            out = srt.read_text(encoding="utf-8")
+            self.assertNotIn("<font ", out.lower())
+            self.assertNotIn("<font\n", out.lower())
+            self.assertNotIn("<font>", out.lower())
+            self.assertNotIn("</font>", out.lower())
+            self.assertIn("<i>you</i>", out)
+            self.assertIn("<b>bold</b>", out)
+            self.assertIn("<fontfake>keep</fontfake>", out)
+            self.assertIn("Morning.", out)
+            self.assertIn("How come <i>you</i>\nalways wake up?", out)
+            self.assertIn("Bare ", out)
 
 
 if __name__ == "__main__":

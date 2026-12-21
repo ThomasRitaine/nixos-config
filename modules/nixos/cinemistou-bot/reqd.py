@@ -1348,13 +1348,14 @@ class ReqService:
         for r in items:
             watch_url = ""
             if r["status"] == "ready" and r.get("external_id") and jf_available:
-                provider = "Tmdb" if r["media_type"] == "movie" else "Tvdb"
+                target = (r.get("candidate") or {}).get("_target") or {}
+                target_ep = target.get("episode_number")
                 try:
-                    jf_hit = self.jellyfin.find_by_provider_id(
-                        r["media_type"],
-                        provider,
+                    jf_hit = self.jellyfin.find_requested_item(
+                        str(r["media_type"]),
                         str(r["external_id"]),
-                        include_episode_streams=False,
+                        season_number=int(r["season_number"]) if r.get("season_number") is not None else None,
+                        episode_number=int(target_ep) if target_ep is not None else None,
                     )
                     watch_url = str((jf_hit or {}).get("cinemistou_url") or "")
                 except Exception:

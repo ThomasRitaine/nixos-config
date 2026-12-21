@@ -618,11 +618,6 @@ class SonarrClient:
 class JellyfinClient:
     """Jellyfin API client supporting JELLYFIN_API_KEY or jfa-go admin credentials."""
 
-    _AUTH_HEADER = (
-        'MediaBrowser Client="CinemistouBot", Device="vps-8karm", '
-        'DeviceId="cinemistou-reqd", Version="1.0.0"'
-    )
-
     def __init__(
         self,
         resolver: DockerResolver,
@@ -630,6 +625,7 @@ class JellyfinClient:
         *,
         container: str = "jellyfin",
         port: int = 8096,
+        device_id: str = "cinemistou-reqd",
         cache_ttl: int = 60,
         channels_ttl: int = 120,
         guide_info_ttl: int = 600,
@@ -639,6 +635,7 @@ class JellyfinClient:
         self.secrets = secrets
         self.container = container
         self.port = port
+        self.device_id = str(device_id or "cinemistou-reqd").strip() or "cinemistou-reqd"
         self.cache_ttl = cache_ttl
         self.channels_ttl = channels_ttl
         self.guide_info_ttl = guide_info_ttl
@@ -654,6 +651,13 @@ class JellyfinClient:
         self._guide_info_expiry = 0.0
         self._server_id = ""
         self._server_id_expiry = 0.0
+
+    def _client_auth_header(self) -> str:
+        safe_dev_id = re.sub(r"[^A-Za-z0-9._-]+", "", self.device_id) or "cinemistou-reqd"
+        return (
+            'MediaBrowser Client="CinemistouBot", Device="vps-8karm", '
+            f'DeviceId="{safe_dev_id}", Version="1.0.0"'
+        )
 
     def _password_creds(self) -> tuple[str, str]:
         try:
@@ -676,7 +680,7 @@ class JellyfinClient:
 
     def _auth_headers(self, token: str) -> dict[str, str]:
         return {
-            "Authorization": f'{self._AUTH_HEADER}, Token="{token}"',
+            "Authorization": f'{self._client_auth_header()}, Token="{token}"',
         }
 
     def _login(self) -> str:
@@ -687,7 +691,7 @@ class JellyfinClient:
             resp = _http_json(
                 f"{self._base_url()}/Users/AuthenticateByName",
                 method="POST",
-                headers={"Authorization": self._AUTH_HEADER},
+                headers={"Authorization": self._client_auth_header()},
                 payload={"Username": user, "Pw": pw},
                 timeout=15.0,
             ) or {}
@@ -782,6 +786,24 @@ class JellyfinClient:
             return f"{base}/web/#/livetv?tab=2&serverId={urllib.parse.quote(sid, safe='')}"
         return f"{base}/web/#/livetv?tab=2"
 
+    @staticmethod
+    def _extract_item_paths(item: dict[str, Any]) -> list[str]:
+        paths: set[str] = set()
+        top_path = str(item.get("Path") or "").strip()
+        if top_path:
+            paths.add(top_path)
+        for ms in item.get("MediaSources") or []:
+            ms_path = str(ms.get("Path") or "").strip()
+            if ms_path:
+                paths.add(ms_path)
+        return sorted(paths)
+
+    @staticmethod
+    def _matches_expected_paths(paths: list[str], expected_filenames: set[str] | None) -> bool:
+        if not expected_filenames:
+            return True
+        return any(os.path.basename(p) in expected_filenames for p in paths if p)
+
     def find_by_provider_id(
         self,
         media_type: str,
@@ -796,7 +818,7 @@ class JellyfinClient:
         with self._lock:
             if force_refresh or not self._items_cache or time.monotonic() >= self._cache_expiry:
                 raw = self._request(
-                    "/Items?IncludeItemTypes=Movie,Series&Recursive=true&Fields=ProviderIds,MediaSources",
+                    "/Items?IncludeItemTypes=Movie,Series&Recursive=true&Fields=ProviderIds,MediaSources,Path",
                     timeout=30.0,
                 ) or {}
                 self._items_cache = list(raw.get("Items") or [])
@@ -845,8 +867,142 @@ class JellyfinClient:
                     "cinemistou_url": self.item_url(item.get("Id")),
                     "audio_languages": sorted(audio_langs),
                     "subtitle_languages": sorted(sub_langs),
+                    "paths": self._extract_item_paths(item),
                 }
         return None
+
+    def find_requested_item(
+        self,
+        media_type: str,
+        external_id: int | str,
+        *,
+        season_number: int | None = None,
+        episode_number: int | None = None,
+        expected_filenames: set[str] | None = None,
+        force_refresh: bool = False,
+    ) -> dict[str, Any] | None:
+        if not self.is_configured():
+            return None
+        kind = str(media_type or "").lower()
+        provider = "Tmdb" if kind == "movie" else "Tvdb"
+        hit = self.find_by_provider_id(
+            kind,
+            provider,
+            str(external_id),
+            force_refresh=force_refresh,
+            include_episode_streams=False,
+        )
+        if not hit or not hit.get("id"):
+            return None
+
+        if kind == "movie":
+            if not self._matches_expected_paths(hit.get("paths") or [], expected_filenames):
+                return None
+            return {**hit, "item_type": "Movie"}
+
+        series_id = str(hit["id"])
+        if season_number is not None and episode_number is not None:
+            want_season = int(season_number)
+            want_episode = int(episode_number)
+            q = urllib.parse.urlencode(
+                {
+                    "ParentId": series_id,
+                    "IncludeItemTypes": "Episode",
+                    "Recursive": "true",
+                    "ParentIndexNumber": want_season,
+                    "IndexNumber": want_episode,
+                    "ExcludeLocationTypes": "Virtual",
+                    "IsMissing": "false",
+                    "Fields": "Path,MediaSources",
+                }
+            )
+            ep_raw = self._request(f"/Items?{q}", timeout=20.0) or {}
+            for ep in ep_raw.get("Items") or []:
+                if ep.get("LocationType") == "Virtual" or ep.get("IsMissing"):
+                    continue
+                if ep.get("ParentIndexNumber") != want_season or ep.get("IndexNumber") != want_episode:
+                    continue
+                if not self._matches_expected_paths(self._extract_item_paths(ep), expected_filenames):
+                    continue
+                ep_id = str(ep.get("Id") or "").strip()
+                if not ep_id:
+                    continue
+                return {
+                    "id": ep_id,
+                    "name": ep.get("Name"),
+                    "cinemistou_url": self.item_url(ep_id),
+                    "item_type": "Episode",
+                }
+            return None
+
+        if season_number is not None:
+            want_season = int(season_number)
+            q_eps = urllib.parse.urlencode(
+                {
+                    "ParentId": series_id,
+                    "IncludeItemTypes": "Episode",
+                    "Recursive": "true",
+                    "ParentIndexNumber": want_season,
+                    "ExcludeLocationTypes": "Virtual",
+                    "IsMissing": "false",
+                    "Fields": "Path,MediaSources",
+                }
+            )
+            ep_raw = self._request(f"/Items?{q_eps}", timeout=20.0) or {}
+            matched_ep = any(
+                ep.get("LocationType") != "Virtual"
+                and not ep.get("IsMissing")
+                and ep.get("ParentIndexNumber") == want_season
+                and self._matches_expected_paths(self._extract_item_paths(ep), expected_filenames)
+                for ep in (ep_raw.get("Items") or [])
+            )
+            if not matched_ep:
+                return None
+
+            q_season = urllib.parse.urlencode(
+                {
+                    "ParentId": series_id,
+                    "IncludeItemTypes": "Season",
+                    "IndexNumber": want_season,
+                    "ExcludeLocationTypes": "Virtual",
+                }
+            )
+            s_raw = self._request(f"/Items?{q_season}", timeout=20.0) or {}
+            for s_item in s_raw.get("Items") or []:
+                if s_item.get("LocationType") == "Virtual":
+                    continue
+                if s_item.get("IndexNumber") != want_season:
+                    continue
+                season_id = str(s_item.get("Id") or "").strip()
+                if season_id:
+                    return {
+                        "id": season_id,
+                        "name": s_item.get("Name"),
+                        "cinemistou_url": self.item_url(season_id),
+                        "item_type": "Season",
+                    }
+            return {**hit, "item_type": "Series"}
+
+        ep_params: dict[str, Any] = {
+            "ParentId": series_id,
+            "IncludeItemTypes": "Episode",
+            "Recursive": "true",
+            "ExcludeLocationTypes": "Virtual",
+            "IsMissing": "false",
+            "Fields": "Path,MediaSources",
+        }
+        if not expected_filenames:
+            ep_params["Limit"] = 1
+        ep_raw = self._request(f"/Items?{urllib.parse.urlencode(ep_params)}", timeout=20.0) or {}
+        matched_any = any(
+            ep.get("LocationType") != "Virtual"
+            and not ep.get("IsMissing")
+            and self._matches_expected_paths(self._extract_item_paths(ep), expected_filenames)
+            for ep in (ep_raw.get("Items") or [])
+        )
+        if not matched_any:
+            return None
+        return {**hit, "item_type": "Series"}
 
     def get_live_tv_guide_info(self, *, force_refresh: bool = False) -> dict[str, Any]:
         if not self.is_configured():
@@ -933,6 +1089,21 @@ class JellyfinClient:
         )
         raw = self._request(f"/Items?{q}", timeout=20.0) or {}
         return list(raw.get("Items") or [])
+
+    def notify_media_updated(self, paths: list[str], *, update_type: str = "Created") -> None:
+        if not self.is_configured():
+            return
+        seen: set[str] = set()
+        updates: list[dict[str, str]] = []
+        for raw in paths:
+            p = str(raw or "").strip()
+            if not p or p in seen:
+                continue
+            seen.add(p)
+            updates.append({"Path": p, "UpdateType": update_type})
+        if not updates:
+            return
+        self._request("/Library/Media/Updated", method="POST", payload={"Updates": updates}, timeout=15.0)
 
     def refresh_library(self) -> None:
         if not self.is_configured():
@@ -1120,7 +1291,18 @@ class BazarrClient:
     def _base_url(self) -> str:
         return f"http://{self.resolver.get_ip(self.container)}:{self.port}"
 
-    def _form_request(self, path: str, method: str, fields: dict[str, Any], timeout: float = 20.0) -> None:
+    def _get_json(self, path: str, timeout: float = 20.0) -> Any:
+        key = self.secrets.bazarr_key()
+        if not key:
+            raise RuntimeError("Missing Bazarr API key")
+        return _http_json(
+            f"{self._base_url()}{path}",
+            method="GET",
+            headers={"X-Api-Key": key},
+            timeout=timeout,
+        )
+
+    def _form_request(self, path: str, method: str, fields: dict[str, Any], timeout: float = 60.0) -> None:
         key = self.secrets.bazarr_key()
         if not key:
             raise RuntimeError("Missing Bazarr API key")
@@ -1141,7 +1323,24 @@ class BazarrClient:
         try:
             self._form_request("/api/movies", "PATCH", {"radarrid": radarr_id, "action": "sync"})
             self._form_request("/api/movies", "PATCH", {"radarrid": radarr_id, "action": "scan-disk"})
-            self._form_request("/api/movies", "PATCH", {"radarrid": radarr_id, "action": "search-missing"})
+            skip_search = False
+            try:
+                resp = self._get_json(f"/api/movies?{urllib.parse.urlencode({'radarrid[]': int(radarr_id)})}")
+                rows = resp.get("data") if isinstance(resp, dict) else None
+                if (
+                    isinstance(rows, list)
+                    and len(rows) == 1
+                    and isinstance(rows[0], dict)
+                    and rows[0].get("radarrId") == int(radarr_id)
+                ):
+                    missing = rows[0].get("missing_subtitles")
+                    if isinstance(missing, list) and len(missing) == 0:
+                        skip_search = True
+            except Exception as exc:
+                print(f"[bazarr] missing_subtitles check({radarr_id}) failed: {exc}", file=sys.stderr)
+                skip_search = False
+            if not skip_search:
+                self._form_request("/api/movies", "PATCH", {"radarrid": radarr_id, "action": "search-missing"})
             return True
         except Exception as exc:
             print(f"[bazarr] sync_and_search_movie({radarr_id}) failed: {exc}", file=sys.stderr)

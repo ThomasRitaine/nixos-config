@@ -388,6 +388,12 @@ is_text_sub() {
   esac
 }
 
+strip_srt_font_tags() {
+  local srt_file="$1"
+  [[ -s "$srt_file" ]] || return 0
+  sed -i -E -z 's/<\/?font([[:space:]][^>]*)?>//gi' -- "$srt_file"
+}
+
 normalize_lang_code() {
   case "${1,,}" in
     fre|fr|fra) printf 'fra\n' ;;
@@ -910,11 +916,13 @@ cmd_encode() {
 
     mv -f -- "$tmp_out" "$final_out"
     if [[ -n "$tmp_en_srt" && -s "$tmp_en_srt" ]]; then
+      strip_srt_font_tags "$tmp_en_srt"
       mv -f -- "$tmp_en_srt" "$final_en_srt"
     elif [[ -n "$tmp_en_srt" ]]; then
       rm -f -- "$tmp_en_srt"
     fi
     if [[ -n "$tmp_fr_srt" && -s "$tmp_fr_srt" ]]; then
+      strip_srt_font_tags "$tmp_fr_srt"
       mv -f -- "$tmp_fr_srt" "$final_fr_srt"
     elif [[ -n "$tmp_fr_srt" ]]; then
       rm -f -- "$tmp_fr_srt"
@@ -1402,12 +1410,14 @@ cmd_ingest() {
     staged_relpaths+=("${final_out#"$stage_dir"/}")
     rsync_relpaths+=("${final_out#"$stage_dir"/}")
     if [[ -n "$tmp_en_srt" && -s "$tmp_en_srt" ]]; then
+      strip_srt_font_tags "$tmp_en_srt"
       mv -f -- "$tmp_en_srt" "$final_en_srt"
       rsync_relpaths+=("${final_en_srt#"$stage_dir"/}")
     elif [[ -n "$tmp_en_srt" ]]; then
       rm -f -- "$tmp_en_srt"
     fi
     if [[ -n "$tmp_fr_srt" && -s "$tmp_fr_srt" ]]; then
+      strip_srt_font_tags "$tmp_fr_srt"
       mv -f -- "$tmp_fr_srt" "$final_fr_srt"
       rsync_relpaths+=("${final_fr_srt#"$stage_dir"/}")
     elif [[ -n "$tmp_fr_srt" ]]; then
