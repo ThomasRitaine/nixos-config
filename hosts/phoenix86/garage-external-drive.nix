@@ -1,4 +1,4 @@
-{ lib, ... }:
+{ lib, pkgs, ... }:
 {
   garageAutoCapacity = "1.3T";
   services.garage.settings.data_dir = lib.mkForce [
@@ -12,9 +12,10 @@
     }
   ];
 
-  systemd.tmpfiles.rules = [
-    "d /mnt/wd-elements/garage-data 0700 root root -"
-  ];
+  systemd.services.garage = {
+    unitConfig.RequiresMountsFor = [ "/mnt/wd-elements" ];
+    serviceConfig.ExecStartPre = "+${pkgs.coreutils}/bin/install -d -m 0700 -o root -g root /mnt/wd-elements/garage-data";
+  };
 
-  systemd.services.garage.unitConfig.RequiresMountsFor = [ "/mnt/wd-elements" ];
+  services.beszel.agent.environment.EXTRA_FILESYSTEMS = "/mnt/wd-elements";
 }
