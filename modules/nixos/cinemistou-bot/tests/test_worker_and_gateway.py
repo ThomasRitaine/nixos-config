@@ -34,7 +34,7 @@ from adapters.whatsapp_cloud import (  # noqa: E402
     parse_webhook_messages,
     verify_signature,
 )
-from clients import NtfyClient, QBittorrentClient, SecretLoader, SonarrClient  # noqa: E402
+from clients import NtfyClient, ProwlarrClient, QBittorrentClient, SecretLoader, SonarrClient  # noqa: E402
 from db import StateDB, normalize_phone_id  # noqa: E402
 from gateway import AgyRunner, GatewayState, _sanitize_user_name, _wrap_untrusted, create_server  # noqa: E402
 import req_cli  # noqa: E402
@@ -1472,6 +1472,73 @@ class TestWorkerAndHRInvariant(unittest.TestCase):
             run_mock.return_value = subprocess.CompletedProcess(["curl"], 0, stdout=b"   \n", stderr=b"")
             self.assertIsNone(qbt_real.find_torrent_by_hash("A" * 40))
             self.assertIsNone(qbt_real.find_torrent_by_hash("not-a-hash"))
+
+    def test_prowlarr_blocks_file_and_loopback_redirects(self) -> None:
+        import io
+        import socket
+        import urllib.error
+        import urllib.request
+        from clients import _build_http_no_redirect_opener
+
+        # Real opener must exclude FileHandler, FTPHandler, and DataHandler.
+        real_opener = _build_http_no_redirect_opener()
+        handler_types = {type(h) for h in real_opener.handlers}
+        self.assertNotIn(urllib.request.FileHandler, handler_types)
+        self.assertNotIn(urllib.request.FTPHandler, handler_types)
+        self.assertNotIn(urllib.request.DataHandler, handler_types)
+
+        resolver = mock.Mock()
+        resolver.get_ip.return_value = "172.18.0.5"
+        client = ProwlarrClient(resolver, SecretLoader(Path("/nonexistent")))
+
+        with self.assertRaises(ValueError):
+            client.fetch_torrent_or_magnet("file:///etc/passwd")
+
+        bad_locs = (
+            "file:///etc/passwd",
+            "http://127.0.0.1:9090/api/v1/query",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[::ffff:169.254.169.254]/",
+            "http://100.64.0.1:3903/metrics",
+            "http://172.18.0.9:7878/api/v3/system/status",
+            "http://172.18.0.5:8080/api/v2/app/preferences",  # wrong port on allowed IP
+            "http://192.168.1.1/",
+            "http://2130706433/",
+            "http://0x7f000001/",
+            "http://127.1/",
+            "http://0177.0.0.1/",
+        )
+        for bad_loc in bad_locs:
+            err = urllib.error.HTTPError(
+                "http://172.18.0.5:9696/1/download",
+                302,
+                "Found",
+                {"Location": bad_loc},
+                io.BytesIO(b""),
+            )
+            fake_opener = mock.Mock()
+            fake_opener.open.side_effect = err
+            with mock.patch("clients._build_http_no_redirect_opener", return_value=fake_opener):
+                with self.assertRaises(ValueError, msg=f"expected block for {bad_loc}"):
+                    client.fetch_torrent_or_magnet("http://prowlarr:9696/1/download")
+            err.close()
+
+        # DNS name resolving to loopback must also be rejected.
+        err = urllib.error.HTTPError(
+            "http://172.18.0.5:9696/1/download",
+            302,
+            "Found",
+            {"Location": "http://evil.example/a.torrent"},
+            io.BytesIO(b""),
+        )
+        fake_opener = mock.Mock()
+        fake_opener.open.side_effect = err
+        fake_addrinfo = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 80))]
+        with mock.patch("clients._build_http_no_redirect_opener", return_value=fake_opener):
+            with mock.patch("clients.socket.getaddrinfo", return_value=fake_addrinfo):
+                with self.assertRaises(ValueError):
+                    client.fetch_torrent_or_magnet("http://prowlarr:9696/1/download")
+        err.close()
 
 
 if __name__ == "__main__":

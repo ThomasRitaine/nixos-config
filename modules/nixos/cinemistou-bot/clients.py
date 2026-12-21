@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import http.client
+import ipaddress
 import json
 import os
 import re
@@ -208,6 +209,62 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         return None
 
 
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+
+
+def _check_global_ip(ip_str: str, label: str) -> None:
+    ip = ipaddress.ip_address(ip_str)
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if not ip.is_global or (isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NET):
+        raise ValueError(f"Blocked non-global torrent URL IP: {label} ({ip})")
+
+
+def _validate_torrent_url(url: str, *, allowed_internal_endpoint: tuple[str, int] | None = None) -> None:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError(f"Blocked torrent URL scheme: {parsed.scheme or 'none'}")
+    host = (parsed.hostname or "").rstrip(".").lower()
+    if not host:
+        raise ValueError("Torrent URL is missing hostname")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    if allowed_internal_endpoint is not None and (host, port) == (
+        allowed_internal_endpoint[0].lower(),
+        allowed_internal_endpoint[1],
+    ):
+        return
+    if host == "localhost" or host.endswith(".localhost"):
+        raise ValueError(f"Blocked internal torrent URL host: {host}")
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        try:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            raise ValueError(f"Cannot resolve torrent URL host: {host}") from exc
+        if not infos:
+            raise ValueError(f"Cannot resolve torrent URL host: {host}")
+        for info in infos:
+            addr = info[4][0].split("%", 1)[0]
+            _check_global_ip(addr, host)
+        return
+    _check_global_ip(host, host)
+
+
+def _build_http_no_redirect_opener() -> urllib.request.OpenerDirector:
+    opener = urllib.request.OpenerDirector()
+    for handler in (
+        urllib.request.UnknownHandler(),
+        urllib.request.HTTPHandler(),
+        urllib.request.HTTPSHandler(),
+        urllib.request.HTTPDefaultErrorHandler(),
+        _NoRedirectHandler(),
+        urllib.request.HTTPErrorProcessor(),
+    ):
+        opener.add_handler(handler)
+    return opener
+
+
 def _http_json(
     url: str,
     *,
@@ -298,28 +355,36 @@ class ProwlarrClient:
 
         parsed = urllib.parse.urlparse(download_url)
         target = download_url
+        allowed_endpoint: tuple[str, int] | None = None
         if parsed.hostname in ("prowlarr", "127.0.0.1", "localhost"):
             ip = self.resolver.get_ip(self.container)
-            netloc = f"{ip}:{parsed.port or self.port}"
+            target_port = parsed.port or self.port
+            allowed_endpoint = (ip, target_port)
+            netloc = f"{ip}:{target_port}"
             target = urllib.parse.urlunparse(parsed._replace(netloc=netloc))
 
-        opener = urllib.request.build_opener(_NoRedirectHandler())
+        _validate_torrent_url(target, allowed_internal_endpoint=allowed_endpoint)
+        opener = _build_http_no_redirect_opener()
         req = urllib.request.Request(target, headers={"User-Agent": "cinemistou-reqd/1.0"})
         for _ in range(5):
             try:
                 with opener.open(req, timeout=timeout) as resp:
                     return resp.read(), None
             except urllib.error.HTTPError as exc:
-                if exc.code in (301, 302, 303, 307, 308):
-                    loc = exc.headers.get("Location") or ""
-                    if loc.startswith("magnet:"):
-                        return None, loc
-                    if not loc:
-                        raise
-                    target = urllib.parse.urljoin(target, loc)
-                    req = urllib.request.Request(target, headers={"User-Agent": "cinemistou-reqd/1.0"})
-                    continue
-                raise
+                try:
+                    if exc.code in (301, 302, 303, 307, 308):
+                        loc = exc.headers.get("Location") or ""
+                        if loc.startswith("magnet:"):
+                            return None, loc
+                        if not loc:
+                            raise
+                        target = urllib.parse.urljoin(target, loc)
+                        _validate_torrent_url(target, allowed_internal_endpoint=allowed_endpoint)
+                        req = urllib.request.Request(target, headers={"User-Agent": "cinemistou-reqd/1.0"})
+                        continue
+                    raise
+                finally:
+                    exc.close()
             except Exception:
                 self.resolver.invalidate(self.container)
                 raise
