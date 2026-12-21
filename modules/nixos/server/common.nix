@@ -1,4 +1,4 @@
-{ pkgs, inputs, ... }:
+{ lib, pkgs, inputs, ... }:
 {
   imports = [
     inputs.agenix.nixosModules.default
@@ -24,11 +24,18 @@
   # Prevent copy fail exploit
   boot.blacklistedKernelModules = [ "algif_aead" ];
 
+  boot.loader.systemd-boot.configurationLimit = lib.mkDefault 10;
+
   # Prevent coredump storms from amplifying disk I/O stalls
   # (supersedes systemd.coredump.extraConfig in NixOS 26.05+)
   systemd.coredump.settings.Coredump = {
     Storage = "none";
     ProcessSizeMax = "0";
+  };
+
+  services.journald.settings.Journal = {
+    SystemMaxUse = "1G";
+    MaxRetentionSec = "14day";
   };
 
   environment.systemPackages = with pkgs; [ git ];
