@@ -112,7 +112,13 @@ in
     ExecStartPost = "+${pkgs.bash}/bin/bash -c 'sleep 1; ${pkgs.iproute2}/bin/ss -H -lnt src 127.0.0.53 sport = :53 | ${pkgs.gnugrep}/bin/grep -q .'";
   };
 
-  services.resolved.enable = true;
+  services.resolved = {
+    enable = true;
+    settings.Resolve = {
+      LLMNR = false;
+      MulticastDNS = false;
+    };
+  };
 
   services.restic.backups.daily.paths = [ "/var/lib/tailscale" ];
 }
