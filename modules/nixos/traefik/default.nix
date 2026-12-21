@@ -19,6 +19,8 @@
     "d /var/lib/traefik/certificates 0755 traefik traefik -"
   ];
 
+  networking.firewall.allowedTCPPorts = [ 80 443 ];
+
   systemd.services.traefik.serviceConfig.SupplementaryGroups = [ "docker" ];
 
   imports = [ ./error-pages.nix ];
