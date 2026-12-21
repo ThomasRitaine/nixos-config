@@ -4,6 +4,12 @@
   pkgs,
   ...
 }:
+let
+  cleanupStaleMediaS3 = pkgs.writeShellScript "cleanup-stale-media-s3" ''
+    export PATH="${lib.makeBinPath [ pkgs.coreutils pkgs.gawk pkgs.util-linux ]}"
+    exec ${pkgs.bash}/bin/bash ${./cleanup-stale-media-s3.sh}
+  '';
+in
 {
   imports = [
     ./hardware-configuration.nix
@@ -56,6 +62,21 @@
   boot.loader.efi.canTouchEfiVariables = false;
 
   boot.kernel.sysctl."vm.swappiness" = 10;
+
+  # rclone runs inside Docker (liveRestore = false) and can fail fusermount3 with
+  # EBUSY while jellyfin/sonarr/radarr/bazarr are stopping, leaving media-s3 in
+  # ENOTCONN and breaking all 5 containers on the next docker.service start.
+  assertions = [
+    {
+      assertion = !config.virtualisation.docker.liveRestore;
+      message = "vps-8karm: cleanup-stale-media-s3 assumes virtualisation.docker.liveRestore = false.";
+    }
+  ];
+
+  systemd.services.docker.serviceConfig = {
+    ExecStartPre = [ "${cleanupStaleMediaS3}" ];
+    ExecStopPost = [ "${cleanupStaleMediaS3}" ];
+  };
 
   networking.hostName = "vps-8karm";
 }
