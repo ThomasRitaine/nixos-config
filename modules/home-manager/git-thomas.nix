@@ -9,7 +9,7 @@
     signing = {
       key = sshSigningKey;
       format = "ssh";
-      signByDefault = true;
+      signByDefault = sshSigningKey != null;
     };
 
     settings = {
