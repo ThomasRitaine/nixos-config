@@ -56,7 +56,21 @@ lib.mkIf (config.networking.hostName == "orarm") {
           --no-modtime \
           --no-checksum
       '';
-      ExecStop = "${pkgs.util-linux}/bin/umount /mnt/garage-rsyncnet-data";
+      ExecStartPost = pkgs.writeShellScript "wait-rsyncnet-mount" ''
+        for _ in $(${pkgs.coreutils}/bin/seq 60); do
+          if ${pkgs.util-linux}/bin/mountpoint -q /mnt/garage-rsyncnet-data; then
+            exit 0
+          fi
+          ${pkgs.coreutils}/bin/sleep 1
+        done
+        echo "Timed out waiting for /mnt/garage-rsyncnet-data mount" >&2
+        exit 1
+      '';
+      ExecStop = pkgs.writeShellScript "unmount-rsyncnet-garage" ''
+        if ${pkgs.util-linux}/bin/mountpoint -q /mnt/garage-rsyncnet-data; then
+          ${pkgs.fuse3}/bin/fusermount3 -u /mnt/garage-rsyncnet-data
+        fi
+      '';
       Restart = "always";
       RestartSec = "10s";
     };
