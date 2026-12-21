@@ -4,7 +4,6 @@
   age.secrets = {
     thomas-password.file = ../../secrets/servers/phoenix86/thomas-password.age;
     root-password.file = ../../secrets/servers/phoenix86/root-password.age;
-    tissou-password.file = ../../secrets/servers/phoenix86/tissou-password.age;
   };
 
   users.mutableUsers = false;
