@@ -29,6 +29,8 @@ let
     cp ${./pretooluse_gate.py} "$out/pretooluse_gate.py"
     cp ${./agent.md} "$out/agent.md"
     cp ${./agy-settings.json} "$out/agy-settings.json"
+    cp ${../cinemistou/ratings.py} "$out/ratings.py"
+    cp ${../cinemistou/ratings-overrides.json} "$out/ratings-overrides.json"
   '';
 
   restoreFahScript = pkgs.writeShellScript "cinemistou-worker-restore-fah" ''
@@ -200,11 +202,13 @@ in
         "PYTHONDONTWRITEBYTECODE=1"
         "CINEMISTOU_DB_PATH=/home/app-manager/applications/cinemistou/req-bot/state.db"
         "CINEMISTOU_MEDIA_BIN=/run/current-system/sw/bin/cinemistou-media"
+        "CINEMISTOU_RATINGS_OVERRIDES=${botSrc}/ratings-overrides.json"
         "BOT_PUBLIC_BASE_URL=https://bot.cinemistou.com"
       ];
       EnvironmentFile =
         [ "-/home/app-manager/applications/cinemistou/req-bot/env" ]
-        ++ lib.optionals hasJellyfinSecret [ config.age.secrets.cinemistou-bot-jellyfin.path ];
+        ++ lib.optionals hasJellyfinSecret [ config.age.secrets.cinemistou-bot-jellyfin.path ]
+        ++ lib.optionals (config.age.secrets ? cinemistou-tmdb) [ config.age.secrets.cinemistou-tmdb.path ];
       ExecStart = "${pkgs.python3}/bin/python3 ${botSrc}/worker.py";
       ExecStopPost = "${restoreFahScript}";
       Restart = "always";

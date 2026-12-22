@@ -1,0 +1,61 @@
+{
+  "_comment": "Declarative Cinemistou parental-rating overrides. Values must use canonical FR tiers: 0+, 6+, 10, 12, 16, 18. Keys: movie:tmdb:<id>, series:tmdb:<id>, series:tvdb:<id>, movie:imdb:<id>, series:imdb:<id>, or (only when provider IDs are empty) series:name:<exact> / movie:name:<exact>.",
+  "overrides": {
+    "movie:tmdb:116741": {
+      "rating": "18",
+      "reason": "Existing manual Jellyfin CustomRating (The Internship)"
+    },
+    "movie:tmdb:9522": {
+      "rating": "18",
+      "reason": "Existing manual Jellyfin CustomRating (Wedding Crashers)"
+    },
+    "movie:tmdb:936585": {
+      "rating": "10",
+      "reason": "Unrated French social/political documentary (A Guide to Love and Fighting Capitalism)"
+    },
+    "movie:tmdb:362476": {
+      "rating": "10",
+      "reason": "Unrated French astrophysics stand-up show (Alexandre Astier - L'Exoconférence)"
+    },
+    "movie:tmdb:49167": {
+      "rating": "12",
+      "reason": "Unrated Moroccan drama with street violence and substance use (Ali Zaoua)"
+    },
+    "movie:tmdb:714194": {
+      "rating": "18",
+      "reason": "Unrated compilation of Attack on Titan S1-S3 (matches main series FR-18)"
+    },
+    "movie:tmdb:473324": {
+      "rating": "16",
+      "reason": "Unrated Moroccan adult social drama (Razzia)"
+    },
+    "movie:tmdb:14645": {
+      "rating": "12",
+      "reason": "FR-TP only with no US/GB/DE cert; dark adult French comedy (Le Père Noël est une ordure)"
+    },
+    "series:tmdb:63871": {
+      "rating": "12",
+      "reason": "Unrated French comedy shorts with mature jokes (Bloqués)"
+    },
+    "series:name:Burning Love (FR)": {
+      "rating": "16",
+      "reason": "Unlinked/unrated French adult parody series (no provider IDs in Jellyfin DB)"
+    },
+    "series:tmdb:42705": {
+      "rating": "12",
+      "reason": "Shonen boxing anime; TMDB only had US TV-PG (Sonarr has TV-14, Fighting Spirit)"
+    },
+    "series:tmdb:101666": {
+      "rating": "10",
+      "reason": "Political satire series; FR-NR, DE=6 (Parliament)"
+    },
+    "series:tmdb:1421": {
+      "rating": "12",
+      "reason": "Family sitcom; FR-16 is an outlier (US TV-PG, GB 12, Modern Family)"
+    },
+    "series:tmdb:63510": {
+      "rating": "12",
+      "reason": "Lighthearted chibi school parody; US TV-14, FR-18 appears copied from main series (Attack on Titan: Junior High)"
+    }
+  }
+}

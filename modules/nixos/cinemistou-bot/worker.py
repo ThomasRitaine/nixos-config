@@ -38,6 +38,14 @@ from clients import (
 from db import StateDB
 from scorer import normalize_lang, sanitize_title, score_releases
 
+try:
+    import ratings
+except ImportError:
+    _sibling_cinemistou = Path(__file__).resolve().parent.parent / "cinemistou"
+    if _sibling_cinemistou.is_dir() and str(_sibling_cinemistou) not in sys.path:
+        sys.path.insert(0, str(_sibling_cinemistou))
+    import ratings
+
 HOST_DOWNLOADS_COMPLETED = Path(
     "/home/app-manager/applications/cinemistou/qbittorrent-downloads/completed"
 )
@@ -348,6 +356,7 @@ class MediaWorker:
         qbt: QBittorrentClient | None = None,
         ntfy: NtfyClient | None = None,
         fah: FoldingAtHomeController | None = None,
+        tmdb: Any | None = None,
         downloads_bot: Path = HOST_DOWNLOADS_BOT,
         downloads_completed: Path | None = None,
         media_s3: Path = HOST_MEDIA_S3,
@@ -371,6 +380,10 @@ class MediaWorker:
         self.qbt = qbt or QBittorrentClient()
         self.ntfy = ntfy or NtfyClient(self.resolver, self.secrets)
         self.fah = fah or FoldingAtHomeController()
+        self.tmdb = tmdb or ratings.TmdbClient(
+            api_key=self.secrets.tmdb_key(),
+            read_access_token=self.secrets.tmdb_token(),
+        )
         self.downloads_bot = downloads_bot
         self.downloads_completed = (
             downloads_completed
@@ -868,6 +881,7 @@ class MediaWorker:
 
         polls_done = 0
         last_exc: Exception | None = None
+        jf_hit: dict[str, Any] | None = None
         if jf_configured:
             if req["media_type"] == "movie":
                 update_paths = [f"/media/movies/{dest_rel}"]
@@ -922,6 +936,8 @@ class MediaWorker:
                     watch_url = str(jf_hit["cinemistou_url"])
                     break
         yr = f" ({req['year']})" if req.get("year") else ""
+        if jf_configured:
+            self._sync_item_rating(req, jf_hit)
         if not watch_url:
             if jf_configured:
                 err_suffix = f", last_err={last_exc}" if last_exc is not None else ""
@@ -954,6 +970,109 @@ class MediaWorker:
         user_summary = ", ".join(names) if names else "user"
         self.ntfy.notify_ready(user_summary, str(req["title"]), req.get("year"), lang_label, elapsed)
         self.db.audit("worker", "request_ready", {"request_id": req_id, "elapsed": elapsed, "dest": dest_rel})
+
+    def _sync_item_rating(self, req: dict[str, Any], jf_hit: dict[str, Any] | None) -> None:
+        req_id = int(req["id"])
+        media_type = str(req.get("media_type") or "").lower()
+        ext_id = str(req.get("external_id") or "").strip()
+        if media_type not in ("movie", "series") or not ext_id:
+            return
+        yr = f" ({req['year']})" if req.get("year") else ""
+        try:
+            target_item_id = ""
+            if media_type == "movie":
+                if isinstance(jf_hit, dict) and jf_hit.get("id"):
+                    target_item_id = str(jf_hit["id"]).strip()
+            else:
+                parent_hit = self.jellyfin.find_by_provider_id(
+                    "series",
+                    "Tvdb",
+                    ext_id,
+                    force_refresh=False,
+                    include_episode_streams=False,
+                )
+                if isinstance(parent_hit, dict) and parent_hit.get("id"):
+                    target_item_id = str(parent_hit["id"]).strip()
+            if not target_item_id:
+                return
+
+            tmdb_id: str | None = ext_id if media_type == "movie" else None
+            tvdb_id: str | None = ext_id if media_type == "series" else None
+            imdb_id: str | None = None
+            official_rating: str | None = None
+            try:
+                admin_id = self.jellyfin.get_admin_user_id()
+                if isinstance(admin_id, str) and admin_id:
+                    full_dto = self.jellyfin.get_item_full(admin_id, target_item_id)
+                    if isinstance(full_dto, dict):
+                        pids = full_dto.get("ProviderIds") or {}
+                        if isinstance(pids, dict):
+                            if pids.get("Tmdb"):
+                                tmdb_id = str(pids["Tmdb"])
+                            if pids.get("Tvdb"):
+                                tvdb_id = str(pids["Tvdb"])
+                            if pids.get("Imdb"):
+                                imdb_id = str(pids["Imdb"])
+                        if full_dto.get("OfficialRating"):
+                            official_rating = str(full_dto["OfficialRating"])
+            except Exception as exc:
+                print(f"worker rating dto lookup error req-{req_id}: {exc}", file=sys.stderr)
+
+            fallback_cert: str | None = None
+            try:
+                if media_type == "movie":
+                    arr_item = self.radarr.get_movie_by_tmdb(int(ext_id))
+                else:
+                    arr_item = self.sonarr.get_series_by_tvdb(int(ext_id))
+                if isinstance(arr_item, dict) and arr_item.get("certification"):
+                    fallback_cert = str(arr_item["certification"])
+            except Exception as exc:
+                print(f"worker rating arr fallback error req-{req_id}: {exc}", file=sys.stderr)
+
+            res = ratings.sync_single_item(
+                self.jellyfin,
+                self.tmdb,
+                item_id=target_item_id,
+                media_type=media_type,
+                tmdb_id=tmdb_id,
+                tvdb_id=tvdb_id,
+                imdb_id=imdb_id,
+                name=str(req.get("title") or ""),
+                fallback_cert=fallback_cert,
+                official_rating=official_rating,
+                apply=True,
+            )
+            if res.get("error"):
+                print(f"worker tmdb rating error req-{req_id}: {res['error']}", file=sys.stderr)
+                self.ntfy.notify_alert(
+                    "Cinemistou Rating Sync Error",
+                    f"{req['title']}{yr}: {res['error']} (kept hidden from kids until synced/overridden)",
+                )
+            elif res.get("custom_rating") is None:
+                self.ntfy.notify_alert(
+                    "Cinemistou Unrated Media",
+                    f"{req['title']}{yr}: no FR/US/GB/DE age rating found; hidden from kid accounts until rated.",
+                )
+            else:
+                self.db.audit(
+                    "worker",
+                    "rating_synced",
+                    {
+                        "request_id": req_id,
+                        "item_id": target_item_id,
+                        "rating": res["custom_rating"],
+                        "source": res["source"],
+                        "applied": bool(res["applied"]),
+                    },
+                )
+                if res.get("needs_review") and res.get("custom_rating") == "0+":
+                    self.ntfy.notify_alert(
+                        "Cinemistou Rating Review",
+                        f"{req['title']}{yr}: assigned 0+ solely from {res['source']}; "
+                        "verify it is kid-safe or add an override.",
+                    )
+        except Exception as exc:
+            print(f"worker rating sync error req-{req_id}: {exc}", file=sys.stderr)
 
     def process_once(self) -> int:
         handled = 0

@@ -1,0 +1,385 @@
+#!/usr/bin/env python3
+"""Unit tests for Cinemistou parental-rating parser, overrides, DTO updates, and tier policies."""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+CINEMISTOU_DIR = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(CINEMISTOU_DIR))
+
+import ratings  # noqa: E402
+
+
+class TestRatingParsers(unittest.TestCase):
+    def test_fr_parser_and_prefixes(self) -> None:
+        self.assertEqual(ratings.parse_fr_cert("FR-TP"), 0)
+        self.assertEqual(ratings.parse_fr_cert("FR-U"), 0)
+        self.assertEqual(ratings.parse_fr_cert("Tous Publics"), 0)
+        self.assertEqual(ratings.parse_fr_cert("Tout public"), 0)
+        self.assertEqual(ratings.parse_fr_cert("0+"), 0)
+        self.assertEqual(ratings.parse_fr_cert("6+"), 6)
+        self.assertEqual(ratings.parse_fr_cert("FR-10"), 10)
+        self.assertEqual(ratings.parse_fr_cert("-12"), 12)
+        self.assertEqual(ratings.parse_fr_cert("FR-12"), 12)
+        self.assertEqual(ratings.parse_fr_cert("16"), 16)
+        self.assertEqual(ratings.parse_fr_cert("FR-18"), 18)
+        self.assertIsNone(ratings.parse_fr_cert("FR-NR"))
+        self.assertIsNone(ratings.parse_fr_cert("NR"))
+        self.assertIsNone(ratings.parse_fr_cert("Public averti"))
+        self.assertIsNone(ratings.parse_fr_cert("PUBLIC AVERTI"))
+        self.assertIsNone(ratings.parse_fr_cert(""))
+
+    def test_us_gb_de_parsers(self) -> None:
+        self.assertEqual(ratings.parse_us_cert("G"), 0)
+        self.assertEqual(ratings.parse_us_cert("TV-Y7-FV"), 6)
+        self.assertEqual(ratings.parse_us_cert("PG", family_pg=True), 6)
+        self.assertEqual(ratings.parse_us_cert("PG", family_pg=False), 10)
+        self.assertEqual(ratings.parse_us_cert("TV-PG-DLV", family_pg=False), 10)
+        self.assertEqual(ratings.parse_us_cert("PG-13"), 12)
+        self.assertEqual(ratings.parse_us_cert("TV-14-V"), 12)
+        self.assertEqual(ratings.parse_us_cert("R"), 16)
+        self.assertEqual(ratings.parse_us_cert("TV-MA-LSV"), 16)
+        self.assertEqual(ratings.parse_us_cert("NC-17"), 18)
+        self.assertIsNone(ratings.parse_us_cert("Tout public"))
+
+        self.assertEqual(ratings.parse_gb_cert("U"), 0)
+        self.assertEqual(ratings.parse_gb_cert("PG", family_pg=True), 6)
+        self.assertEqual(ratings.parse_gb_cert("12A"), 12)
+        self.assertEqual(ratings.parse_gb_cert("15"), 16)
+        self.assertEqual(ratings.parse_gb_cert("18"), 18)
+
+        self.assertEqual(ratings.parse_de_cert("0"), 0)
+        self.assertEqual(ratings.parse_de_cert("FSK 6"), 6)
+        self.assertEqual(ratings.parse_de_cert("12"), 12)
+        self.assertEqual(ratings.parse_de_cert("16"), 16)
+        self.assertEqual(ratings.parse_de_cert("18"), 18)
+
+    def test_malformed_negative_official_rating_fix(self) -> None:
+        self.assertEqual(ratings.normalize_malformed_official_rating("-12"), "FR-12")
+        self.assertEqual(ratings.normalize_malformed_official_rating("-10"), "FR-10")
+        self.assertIsNone(ratings.normalize_malformed_official_rating("FR-12"))
+        self.assertIsNone(ratings.normalize_malformed_official_rating("PG-13"))
+        self.assertIsNone(ratings.normalize_malformed_official_rating(None))
+
+
+class TestComputeEffectiveRating(unittest.TestCase):
+    def test_conservative_max_across_countries(self) -> None:
+        res = ratings.compute_effective_rating(
+            media_type="movie",
+            tmdb_id="20504",
+            tmdb_certs={"FR": ["U"], "US": ["R"], "GB": ["15"], "DE": ["16"]},
+            genres={28},
+        )
+        self.assertEqual(res["rating"], "16")
+        self.assertEqual(res["source"], "tmdb")
+        self.assertFalse(res["needs_review"])
+
+    def test_family_pg_vs_non_family_pg(self) -> None:
+        coco = ratings.compute_effective_rating(
+            media_type="movie",
+            tmdb_id="354912",
+            tmdb_certs={"FR": ["TP"], "US": ["PG"], "GB": ["PG"], "DE": ["0"]},
+            genres={ratings.GENRE_ANIMATION, ratings.GENRE_FAMILY},
+        )
+        self.assertEqual(coco["rating"], "6+")
+
+        star_wars = ratings.compute_effective_rating(
+            media_type="movie",
+            tmdb_id="11",
+            tmdb_certs={"FR": ["TP"], "US": ["PG"], "GB": ["U"], "DE": ["6"]},
+            genres={12, 28, 878},
+        )
+        self.assertEqual(star_wars["rating"], "10")
+
+        # Animation PG overridden when another country rates >=12.
+        edgy_anim = ratings.compute_effective_rating(
+            media_type="movie",
+            tmdb_id="999",
+            tmdb_certs={"FR": ["TP"], "US": ["PG"], "DE": ["12"]},
+            genres={ratings.GENRE_ANIMATION},
+        )
+        self.assertEqual(edgy_anim["rating"], "12")
+
+    def test_only_fr_zero_flags_review(self) -> None:
+        res = ratings.compute_effective_rating(
+            media_type="movie",
+            tmdb_id="14645",
+            tmdb_certs={"FR": ["TP"]},
+            genres={35},
+        )
+        self.assertEqual(res["rating"], "0+")
+        self.assertTrue(res["needs_review"])
+
+    def test_override_precedence_and_name_fallback_only_without_provider_ids(self) -> None:
+        overrides = {
+            "movie:tmdb:9522": {"rating": "18", "reason": "Manual"},
+            "series:name:Burning Love (FR)": {"rating": "16", "reason": "Unlinked"},
+        }
+        hit = ratings.compute_effective_rating(
+            media_type="movie",
+            tmdb_id="9522",
+            tmdb_certs={"FR": ["TP"], "US": ["G"]},
+            overrides=overrides,
+        )
+        self.assertEqual(hit["rating"], "18")
+        self.assertEqual(hit["source"], "override:movie:tmdb:9522")
+
+        # Name fallback works when no provider IDs exist.
+        unlinked = ratings.compute_effective_rating(
+            media_type="series",
+            name="Burning Love (FR)",
+            overrides=overrides,
+        )
+        self.assertEqual(unlinked["rating"], "16")
+        self.assertEqual(unlinked["source"], "override:series:name:Burning Love (FR)")
+
+        # Name fallback must NOT trigger if a provider ID is present.
+        with_id = ratings.compute_effective_rating(
+            media_type="series",
+            tvdb_id="12345",
+            name="Burning Love (FR)",
+            overrides=overrides,
+        )
+        self.assertIsNone(with_id["rating"])
+        self.assertEqual(with_id["source"], "unrated")
+
+    def test_shipped_overrides_file_is_valid(self) -> None:
+        path = CINEMISTOU_DIR / "ratings-overrides.json"
+        ov = ratings.load_overrides(path)
+        self.assertIn("movie:tmdb:116741", ov)
+        self.assertIn("movie:tmdb:9522", ov)
+        self.assertIn("movie:tmdb:14645", ov)
+        self.assertIn("series:name:Burning Love (FR)", ov)
+        for key, meta in ov.items():
+            self.assertIn(meta["rating"], ratings.CANONICAL_RATINGS, f"bad rating for {key}")
+
+    def test_invalid_override_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "bad.json"
+            bad.write_text(json.dumps({"overrides": {"movie:tmdb:1": {"rating": "PG-13"}}}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                ratings.load_overrides(bad)
+
+    def test_missing_explicit_overrides_raises(self) -> None:
+        with self.assertRaises(FileNotFoundError):
+            ratings.load_overrides("/nonexistent/overrides.json")
+        with mock.patch.dict("os.environ", {"CINEMISTOU_RATINGS_OVERRIDES": "/nonexistent/env.json"}):
+            with self.assertRaises(FileNotFoundError):
+                ratings.load_overrides()
+
+    def test_sync_single_item_fails_closed_on_tmdb_error_or_unconfigured(self) -> None:
+        fake_jf = mock.Mock()
+        err_tmdb = mock.Mock()
+        err_tmdb.is_configured.return_value = True
+        err_tmdb.fetch_movie_ratings.side_effect = RuntimeError("TMDB timeout")
+
+        res_err = ratings.sync_single_item(
+            fake_jf,
+            err_tmdb,
+            item_id="m1",
+            media_type="movie",
+            tmdb_id="20504",
+            fallback_cert="G",
+            official_rating="FR-U",
+            overrides={},
+            apply=True,
+        )
+        self.assertIsNone(res_err["custom_rating"])
+        self.assertEqual(res_err["source"], "tmdb_error")
+        self.assertFalse(res_err["applied"])
+        self.assertIn("TMDB timeout", res_err["error"])
+        fake_jf.update_item_rating.assert_not_called()
+
+        unconf_tmdb = mock.Mock()
+        unconf_tmdb.is_configured.return_value = False
+        res_unconf = ratings.sync_single_item(
+            fake_jf,
+            unconf_tmdb,
+            item_id="m1",
+            media_type="movie",
+            tmdb_id="20504",
+            fallback_cert="G",
+            official_rating="FR-U",
+            overrides={},
+            apply=True,
+        )
+        self.assertIsNone(res_unconf["custom_rating"])
+        self.assertEqual(res_unconf["source"], "tmdb_unconfigured")
+        self.assertFalse(res_unconf["applied"])
+        fake_jf.update_item_rating.assert_not_called()
+
+        # Explicit opt-in allows fallback on error.
+        res_opt = ratings.sync_single_item(
+            fake_jf,
+            err_tmdb,
+            item_id="m1",
+            media_type="movie",
+            tmdb_id="20504",
+            official_rating="FR-U",
+            overrides={},
+            apply=False,
+            allow_fallback_on_error=True,
+        )
+        self.assertEqual(res_opt["custom_rating"], "0+")
+        self.assertEqual(res_opt["source"], "jellyfin_official")
+
+    def test_tmdb_cache_ttl_and_empty_not_cached_and_http_error_closed(self) -> None:
+        import urllib.error
+
+        client = ratings.TmdbClient(read_access_token="tok", cache_ttl=10.0, max_cache_entries=2)
+        calls = {"n": 0}
+
+        def fake_json(_url: str, **_kw: object) -> dict[str, object]:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return {"genres": [], "release_dates": {"results": []}}
+            return {
+                "genres": [{"id": 16}],
+                "release_dates": {"results": [{"iso_3166_1": "FR", "release_dates": [{"certification": "TP"}]}]},
+            }
+
+        with mock.patch.object(ratings, "_http_json", side_effect=fake_json):
+            self.assertEqual(client.fetch_movie_ratings("100")[1], {})
+            # Empty result must NOT be cached, so second call hits TMDB again.
+            self.assertEqual(client.fetch_movie_ratings("100")[1], {"FR": ["TP"]})
+            # Non-empty result IS cached.
+            self.assertEqual(client.fetch_movie_ratings("100")[1], {"FR": ["TP"]})
+            self.assertEqual(calls["n"], 2)
+
+        # Force TTL expiration -> refetches.
+        client._cache[("movie", "100")] = (0.0, ({16}, {"FR": ["TP"]}))
+        with mock.patch.object(ratings, "_http_json", side_effect=fake_json):
+            client.fetch_movie_ratings("100")
+            self.assertEqual(calls["n"], 3)
+
+        # Verify HTTPError is closed on 429 and 404.
+        err_429 = urllib.error.HTTPError("https://api.themoviedb.org/3/x", 429, "Too Many", {}, None)
+        err_429.close = mock.Mock()
+        err_404 = urllib.error.HTTPError("https://api.themoviedb.org/3/x", 404, "Not Found", {}, None)
+        err_404.close = mock.Mock()
+        with (
+            mock.patch.object(ratings, "_http_json", side_effect=[err_429, err_404]),
+            mock.patch.object(ratings.time, "sleep", return_value=None),
+        ):
+            self.assertEqual(client._get("/movie/1"), {})
+        err_429.close.assert_called_once()
+        err_404.close.assert_called_once()
+
+
+class TestDtoAndPolicyHelpers(unittest.TestCase):
+    def test_build_updated_item_dto_preserves_metadata(self) -> None:
+        original = {
+            "Id": "abc",
+            "Name": "The Office (US)",
+            "Overview": "Paper company mockumentary",
+            "Genres": ["Comedy"],
+            "Tags": ["workplace"],
+            "People": [{"Name": "Steve Carell", "Type": "Actor"}],
+            "ProviderIds": {"Tmdb": "2316", "Tvdb": "73244"},
+            "PremiereDate": "2005-03-24T00:00:00Z",
+            "ProductionYear": 2005,
+            "OfficialRating": "-12",
+            "CustomRating": None,
+            "LockData": False,
+        }
+        updated, changed = ratings.build_updated_item_dto(
+            original,
+            custom_rating="12",
+            fix_official_rating="FR-12",
+            add_tags=["Workplace", "sitcom"],
+        )
+        self.assertTrue(changed)
+        self.assertEqual(updated["CustomRating"], "12")
+        self.assertEqual(updated["OfficialRating"], "FR-12")
+        self.assertEqual(updated["Tags"], ["workplace", "sitcom"])
+        self.assertEqual(updated["Overview"], original["Overview"])
+        self.assertEqual(updated["People"], original["People"])
+        self.assertEqual(updated["ProviderIds"], original["ProviderIds"])
+        self.assertEqual(updated["PremiereDate"], original["PremiereDate"])
+        # Original dict must not be mutated.
+        self.assertIsNone(original["CustomRating"])
+
+        # Re-applying identical state reports unchanged.
+        _, changed2 = ratings.build_updated_item_dto(
+            updated,
+            custom_rating="12",
+            fix_official_rating="FR-12",
+            add_tags=["sitcom"],
+        )
+        self.assertFalse(changed2)
+
+    def test_build_tier_policy_excludes_recordings_and_livetv(self) -> None:
+        folder_ids = {"movies": "id-movies", "shows": "id-shows"}
+        base = {"IsAdministrator": False, "EnableAllFolders": True, "EnableLiveTvAccess": True}
+
+        kid = ratings.build_tier_policy(base, "kids-6", folder_ids)
+        self.assertEqual(kid["MaxParentalRating"], 6)
+        self.assertIsNone(kid["MaxParentalSubRating"])
+        self.assertFalse(kid["EnableLiveTvAccess"])
+        self.assertFalse(kid["EnableLiveTvManagement"])
+        self.assertFalse(kid["EnableAllFolders"])
+        self.assertEqual(kid["EnabledFolders"], ["id-movies", "id-shows"])
+        self.assertIn("Movie", kid["BlockUnratedItems"])
+        self.assertIn("Episode", kid["BlockUnratedItems"])
+        self.assertIn("LiveTvProgram", kid["BlockUnratedItems"])
+
+        adult = ratings.build_tier_policy(kid, "adult", folder_ids)
+        self.assertIsNone(adult["MaxParentalRating"])
+        self.assertEqual(adult["BlockUnratedItems"], [])
+        self.assertTrue(adult["EnableLiveTvAccess"])
+        self.assertTrue(adult["EnableAllFolders"])
+        self.assertEqual(adult["EnabledFolders"], [])
+
+        # Missing required folder ('shows') must fail instead of silently locking to movies only.
+        with self.assertRaises(RuntimeError):
+            ratings.build_tier_policy(base, "kids-6", {"movies": "id-movies"})
+
+    def test_dry_run_sync_and_profiles_never_post(self) -> None:
+        fake_jf = mock.Mock()
+        fake_jf.list_library_items.return_value = [
+            {
+                "id": "m1",
+                "media_type": "movie",
+                "name": "Aladdin",
+                "year": 1992,
+                "official_rating": "FR-TP",
+                "custom_rating": None,
+                "score": 0,
+                "path": "/media/movies/Aladdin",
+                "provider_ids": {"Tmdb": "812"},
+            }
+        ]
+        fake_jf.list_users.return_value = [
+            {"Id": "u-admin", "Name": "thomas", "Policy": {"IsAdministrator": True}}
+        ]
+        fake_jf.get_library_folder_ids.return_value = {"movies": "fm", "shows": "fs"}
+        fake_tmdb = mock.Mock()
+        fake_tmdb.is_configured.return_value = True
+        fake_tmdb.fetch_movie_ratings.return_value = ({16, 10751}, {"FR": ["TP"], "US": ["G"]})
+
+        with (
+            mock.patch.object(ratings, "JellyfinAdminClient", return_value=fake_jf),
+            mock.patch.object(ratings, "TmdbClient", return_value=fake_tmdb),
+        ):
+            rc = ratings.main(["sync", "--source", "api", "--radarr-db", "", "--sonarr-db", ""])
+            self.assertEqual(rc, 0)
+            fake_jf.update_item_rating.assert_not_called()
+
+            rc_prof = ratings.main(["profiles"])
+            self.assertEqual(rc_prof, 0)
+            fake_jf.create_user.assert_not_called()
+            fake_jf.update_user_policy.assert_not_called()
+
+            rc_adm = ratings.main(["set-user", "thomas", "kids-6", "--apply"])
+            self.assertEqual(rc_adm, 2)
+            fake_jf.update_user_policy.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -186,6 +186,12 @@ class SecretLoader:
     def jellyfin_key(self) -> str:
         return os.environ.get("JELLYFIN_API_KEY", "").strip()
 
+    def tmdb_key(self) -> str:
+        return os.environ.get("TMDB_API_KEY", "").strip()
+
+    def tmdb_token(self) -> str:
+        return os.environ.get("TMDB_READ_ACCESS_TOKEN", "").strip()
+
     def ntfy_token(self) -> str:
         return os.environ.get("NTFY_TOKEN", "").strip()
 
@@ -651,6 +657,7 @@ class JellyfinClient:
         self._guide_info_expiry = 0.0
         self._server_id = ""
         self._server_id_expiry = 0.0
+        self._admin_user_id = ""
 
     def _client_auth_header(self) -> str:
         safe_dev_id = re.sub(r"[^A-Za-z0-9._-]+", "", self.device_id) or "cinemistou-reqd"
@@ -1109,6 +1116,85 @@ class JellyfinClient:
         if not self.is_configured():
             return
         self._request("/Library/Refresh", method="POST", timeout=15.0)
+
+    def get_admin_user_id(self) -> str:
+        with self._lock:
+            if self._admin_user_id:
+                return self._admin_user_id
+        users = self._request("/Users", timeout=15.0) or []
+        for user in users:
+            if (user.get("Policy") or {}).get("IsAdministrator"):
+                uid = str(user.get("Id") or "").strip()
+                if uid:
+                    with self._lock:
+                        self._admin_user_id = uid
+                    return uid
+        raise RuntimeError("No Jellyfin administrator user found")
+
+    def get_item_full(self, admin_user_id: str, item_id: str) -> dict[str, Any]:
+        return dict(
+            self._request(
+                f"/Users/{urllib.parse.quote(str(admin_user_id), safe='')}/Items/{urllib.parse.quote(str(item_id), safe='')}",
+                timeout=20.0,
+            )
+            or {}
+        )
+
+    def update_item_rating(
+        self,
+        item_id: str,
+        custom_rating: str,
+        *,
+        fix_official_rating: str | None = None,
+        add_tags: list[str] | None = None,
+    ) -> bool:
+        if custom_rating not in ("0+", "6+", "10", "12", "16", "18"):
+            raise ValueError(f"Invalid canonical custom rating: {custom_rating!r}")
+        if not self.is_configured():
+            return False
+        full: dict[str, Any] = {}
+        for attempt in range(2):
+            admin_id = self.get_admin_user_id()
+            try:
+                full = self.get_item_full(admin_id, item_id)
+                break
+            except urllib.error.HTTPError as exc:
+                code = exc.code
+                if code in (403, 404) and attempt == 0:
+                    exc.close()
+                    with self._lock:
+                        self._admin_user_id = ""
+                    continue
+                raise
+        if not full:
+            raise RuntimeError(f"Jellyfin item {item_id} returned empty DTO")
+        dto = json.loads(json.dumps(full))
+        changed = False
+        if dto.get("CustomRating") != custom_rating:
+            dto["CustomRating"] = custom_rating
+            changed = True
+        if fix_official_rating and dto.get("OfficialRating") != fix_official_rating:
+            dto["OfficialRating"] = fix_official_rating
+            changed = True
+        if add_tags:
+            existing = list(dto.get("Tags") or [])
+            lower_seen = {str(t).strip().lower() for t in existing}
+            for tag in add_tags:
+                clean = str(tag).strip()
+                if clean and clean.lower() not in lower_seen:
+                    existing.append(clean)
+                    lower_seen.add(clean.lower())
+                    changed = True
+            dto["Tags"] = existing
+        if not changed:
+            return False
+        self._request(
+            f"/Items/{urllib.parse.quote(str(item_id), safe='')}",
+            method="POST",
+            payload=dto,
+            timeout=20.0,
+        )
+        return True
 
 
 class TorrentAlreadyExistsError(RuntimeError):

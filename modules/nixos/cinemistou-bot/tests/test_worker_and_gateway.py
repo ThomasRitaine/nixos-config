@@ -1960,5 +1960,236 @@ class TestWorkerAndHRInvariant(unittest.TestCase):
             self.assertIn("Bare ", out)
 
 
+class TestAutoRatingSync(unittest.TestCase):
+    def test_jellyfin_update_item_rating_roundtrip(self) -> None:
+        from clients import JellyfinClient
+
+        resolver = mock.Mock()
+        resolver.get_ip.return_value = "172.18.0.10"
+        secrets = mock.Mock()
+        secrets.jellyfin_key.return_value = "jf-key"
+        jf = JellyfinClient(resolver, secrets)
+
+        full_dto = {
+            "Id": "item-1",
+            "Name": "The Office (US)",
+            "Overview": "Paper company",
+            "OfficialRating": "-12",
+            "CustomRating": None,
+            "Tags": ["comedy"],
+            "Genres": ["Comedy"],
+            "ProviderIds": {"Tmdb": "2316"},
+        }
+        calls: list[tuple[str, str, object]] = []
+
+        def fake_request(path: str, *, method: str = "GET", payload: object = None, timeout: float = 20.0) -> object:
+            calls.append((method, path, payload))
+            if path == "/Users":
+                return [{"Id": "admin-1", "Policy": {"IsAdministrator": True}}]
+            if path == "/Users/admin-1/Items/item-1":
+                return full_dto
+            if method == "POST" and path == "/Items/item-1":
+                return None
+            raise AssertionError(f"Unexpected call: {method} {path}")
+
+        with mock.patch.object(jf, "_request", side_effect=fake_request):
+            self.assertTrue(
+                jf.update_item_rating("item-1", "12", fix_official_rating="FR-12", add_tags=["sitcom"])
+            )
+
+        post_calls = [c for c in calls if c[0] == "POST"]
+        self.assertEqual(len(post_calls), 1)
+        body = post_calls[0][2]
+        assert isinstance(body, dict)
+        self.assertEqual(body["CustomRating"], "12")
+        self.assertEqual(body["OfficialRating"], "FR-12")
+        self.assertEqual(body["Tags"], ["comedy", "sitcom"])
+        self.assertEqual(body["Overview"], "Paper company")
+        self.assertEqual(body["ProviderIds"], {"Tmdb": "2316"})
+
+    def test_worker_syncs_movie_and_series_parent_ratings_and_handles_unrated_or_tmdb_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dl_dir = root / "downloads" / "cinemistou-bot"
+            s3 = root / "media-s3"
+            (dl_dir).mkdir(parents=True)
+            (s3 / "movies" / "MovieA").mkdir(parents=True)
+            (s3 / "series" / "ShowB" / "Season 2").mkdir(parents=True)
+            (s3 / "movies" / "UnratedC").mkdir(parents=True)
+            (s3 / "movies" / "ErrD").mkdir(parents=True)
+            (s3 / "movies" / "ReviewE").mkdir(parents=True)
+            (dl_dir / "file.mkv").write_bytes(b"0" * (16 * 1024 * 1024))
+
+            db = StateDB(root / "state.db")
+            try:
+                db.add_user("+33611112222", "Thomas", "wa")
+                r_movie = db.create_request(
+                    requester_id="+33611112222",
+                    media_type="movie",
+                    external_id=20504,
+                    arr_id=10,
+                    title="Book of Eli",
+                    year=2010,
+                    original_lang="eng",
+                    requested_lang="original",
+                    season_number=None,
+                    status="downloading",
+                    candidate={"size_gb": 2.0, "audio_class": "original"},
+                )
+                r_ep = db.create_request(
+                    requester_id="+33611112222",
+                    media_type="series",
+                    external_id=73244,
+                    arr_id=20,
+                    title="The Office (US)",
+                    year=2005,
+                    original_lang="eng",
+                    requested_lang="original",
+                    season_number=2,
+                    status="downloading",
+                    candidate={"size_gb": 1.0, "audio_class": "original", "_target": {"episode_number": 5}},
+                )
+                r_unrated = db.create_request(
+                    requester_id="+33611112222",
+                    media_type="movie",
+                    external_id=999999,
+                    arr_id=30,
+                    title="Mystery Film",
+                    year=2026,
+                    original_lang="fra",
+                    requested_lang="original",
+                    season_number=None,
+                    status="downloading",
+                    candidate={"size_gb": 1.5, "audio_class": "original"},
+                )
+                r_err = db.create_request(
+                    requester_id="+33611112222",
+                    media_type="movie",
+                    external_id=888888,
+                    arr_id=40,
+                    title="Outage Film",
+                    year=2026,
+                    original_lang="eng",
+                    requested_lang="original",
+                    season_number=None,
+                    status="downloading",
+                    candidate={"size_gb": 1.5, "audio_class": "original"},
+                )
+                r_review = db.create_request(
+                    requester_id="+33611112222",
+                    media_type="movie",
+                    external_id=777777,
+                    arr_id=50,
+                    title="French Comedy",
+                    year=2026,
+                    original_lang="fra",
+                    requested_lang="original",
+                    season_number=None,
+                    status="downloading",
+                    candidate={"size_gb": 1.5, "audio_class": "original"},
+                )
+
+                radarr = mock.Mock()
+                radarr.get_movie.side_effect = lambda mid: {
+                    10: {"path": "/media/movies/MovieA"},
+                    30: {"path": "/media/movies/UnratedC"},
+                    40: {"path": "/media/movies/ErrD"},
+                    50: {"path": "/media/movies/ReviewE"},
+                }[mid]
+                radarr.get_movie_by_tmdb.return_value = {}
+                radarr.rescan_movie.return_value = {}
+                sonarr = mock.Mock()
+                sonarr.get_series.return_value = {"path": "/media/series/ShowB"}
+                sonarr.get_series_by_tvdb.return_value = {}
+                sonarr.rescan_series.return_value = {}
+
+                jf = mock.Mock()
+                jf.is_configured.return_value = True
+                jf.get_admin_user_id.return_value = "admin-1"
+                jf.get_item_full.side_effect = lambda _aid, iid: {
+                    "jf-movie-a": {"Id": "jf-movie-a", "OfficialRating": "FR-U", "ProviderIds": {"Tmdb": "20504"}},
+                    "jf-series-b": {"Id": "jf-series-b", "OfficialRating": "-12", "ProviderIds": {"Tvdb": "73244", "Tmdb": "2316"}},
+                    "jf-unrated-c": {"Id": "jf-unrated-c", "OfficialRating": None, "ProviderIds": {"Tmdb": "999999"}},
+                    "jf-err-d": {"Id": "jf-err-d", "OfficialRating": "FR-U", "ProviderIds": {"Tmdb": "888888"}},
+                    "jf-review-e": {"Id": "jf-review-e", "OfficialRating": "FR-TP", "ProviderIds": {"Tmdb": "777777"}},
+                }[iid]
+                jf.find_by_provider_id.return_value = {"id": "jf-series-b"}
+                jf.find_requested_item.side_effect = [
+                    {"id": "jf-movie-a", "cinemistou_url": "https://cinemistou.com/m/a"},
+                    {"id": "jf-episode-b-s02e05", "cinemistou_url": "https://cinemistou.com/ep/5"},
+                    {"id": "jf-unrated-c", "cinemistou_url": "https://cinemistou.com/m/c"},
+                    {"id": "jf-err-d", "cinemistou_url": "https://cinemistou.com/m/d"},
+                    {"id": "jf-review-e", "cinemistou_url": "https://cinemistou.com/m/e"},
+                ]
+                jf.update_item_rating.return_value = True
+
+                tmdb = mock.Mock()
+                tmdb.is_configured.return_value = True
+
+                def fake_movie_ratings(tid: str) -> tuple[set[int], dict[str, list[str]]]:
+                    if tid == "20504":
+                        return ({28}, {"FR": ["U"], "US": ["R"]})
+                    if tid == "888888":
+                        raise RuntimeError("TMDB timeout")
+                    if tid == "777777":
+                        return ({35}, {"FR": ["TP"]})
+                    return (set(), {})
+
+                tmdb.fetch_movie_ratings.side_effect = fake_movie_ratings
+                tmdb.fetch_series_ratings.return_value = ({35}, {"FR": ["12"], "US": ["TV-14"]})
+
+                ntfy = mock.Mock()
+                worker = MediaWorker(
+                    db=db,
+                    radarr=radarr,
+                    sonarr=sonarr,
+                    bazarr=mock.Mock(),
+                    jellyfin=jf,
+                    ntfy=ntfy,
+                    tmdb=tmdb,
+                    downloads_bot=dl_dir,
+                    media_s3=s3,
+                    fah_marker=root / ".fah-paused",
+                    probe_fn=lambda _p: {"audio_langs": {"eng", "fra"}, "track_count": 1, "needs_transcode": False},
+                    ingest_runner=lambda _cmd: (0, "ok"),
+                    jellyfin_poll_sleep_fn=lambda _s: None,
+                )
+                torrent = {
+                    "hash": "t1",
+                    "name": "file.mkv",
+                    "content_path": "/downloads/completed/cinemistou-bot/file.mkv",
+                    "progress": 1.0,
+                    "amount_left": 0,
+                    "downloaded": 100,
+                }
+                for r in (r_movie, r_ep, r_unrated, r_err, r_review):
+                    worker._process_completed(r, torrent)
+
+                self.assertEqual(
+                    jf.update_item_rating.call_args_list,
+                    [
+                        mock.call("jf-movie-a", "16", fix_official_rating=None, add_tags=None),
+                        mock.call("jf-series-b", "12", fix_official_rating="FR-12", add_tags=None),
+                        mock.call("jf-review-e", "0+", fix_official_rating=None, add_tags=None),
+                    ],
+                )
+                alerts = [(c.args[0], c.args[1]) for c in ntfy.notify_alert.call_args_list if c.args]
+                unrated_alerts = [a for a in alerts if a[0] == "Cinemistou Unrated Media"]
+                err_alerts = [a for a in alerts if a[0] == "Cinemistou Rating Sync Error"]
+                review_alerts = [a for a in alerts if a[0] == "Cinemistou Rating Review"]
+                self.assertEqual(len(unrated_alerts), 1)
+                self.assertEqual(len(err_alerts), 1)
+                self.assertIn("TMDB timeout", err_alerts[0][1])
+                self.assertEqual(len(review_alerts), 1)
+                for r in (r_movie, r_ep, r_unrated, r_err, r_review):
+                    cur = db.get_request(int(r["id"]))
+                    self.assertIsNotNone(cur)
+                    self.assertEqual(cur["status"], "ready")
+                notifs = db.list_pending_notifications(limit=10)
+                self.assertEqual(len(notifs), 5)
+            finally:
+                db.close()
+
+
 if __name__ == "__main__":
     unittest.main()

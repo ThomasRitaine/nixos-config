@@ -1,10 +1,15 @@
 {
+  config,
   lib,
   pkgs,
   ...
 }:
 
 let
+  tmdbSecretFile = ../../../secrets/servers/vps-8karm/cinemistou-tmdb.env.age;
+  hasTmdbSecret = builtins.pathExists tmdbSecretFile;
+  hasJellyfinSecret = config.age.secrets ? cinemistou-bot-jellyfin;
+
   runtimePath = lib.makeBinPath [
     pkgs.coreutils
     pkgs.findutils
@@ -29,9 +34,67 @@ let
     fi
     exec /run/wrappers/bin/sudo -n -u app-manager ${cinemistouMediaInner}/bin/cinemistou-media-inner "$@"
   '';
+
+  cinemistouRatingsInner = pkgs.writeShellScriptBin "cinemistou-ratings-inner" ''
+    set -euo pipefail
+    export PATH="${lib.makeBinPath [ pkgs.coreutils ]}"
+    cd /home/app-manager || exit 1
+
+    load_env_file() {
+      local file="$1"
+      local line key val
+      if [ ! -r "$file" ]; then
+        echo "WARNING: Secret file not readable: $file" >&2
+        return 0
+      fi
+      while IFS= read -r line || [ -n "$line" ]; do
+        line="''${line%$'\r'}"
+        case "$line" in
+          ""|\#*) continue ;;
+        esac
+        if [[ "$line" =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]; then
+          key="''${BASH_REMATCH[1]}"
+          val="''${BASH_REMATCH[2]}"
+          if [[ "$val" =~ ^\"(.*)\"$ || "$val" =~ ^\'(.*)\'$ ]]; then
+            val="''${BASH_REMATCH[1]}"
+          fi
+          export "$key=$val"
+        fi
+      done < "$file"
+    }
+
+    ${lib.optionalString hasTmdbSecret ''
+      load_env_file ${lib.escapeShellArg config.age.secrets.cinemistou-tmdb.path}
+    ''}
+    ${lib.optionalString hasJellyfinSecret ''
+      load_env_file ${lib.escapeShellArg config.age.secrets.cinemistou-bot-jellyfin.path}
+    ''}
+    export CINEMISTOU_RATINGS_OVERRIDES="${./ratings-overrides.json}"
+    export PYTHONDONTWRITEBYTECODE=1
+    exec ${pkgs.python3}/bin/python3 ${./ratings.py} "$@"
+  '';
+
+  cinemistouRatings = pkgs.writeShellScriptBin "cinemistou-ratings" ''
+    if [[ "$(${pkgs.coreutils}/bin/id -un)" == "app-manager" ]]; then
+      exec ${cinemistouRatingsInner}/bin/cinemistou-ratings-inner "$@"
+    fi
+    exec /run/wrappers/bin/sudo -n -u app-manager ${cinemistouRatingsInner}/bin/cinemistou-ratings-inner "$@"
+  '';
 in
 {
-  environment.systemPackages = [ cinemistouMedia ];
+  age.secrets = lib.optionalAttrs hasTmdbSecret {
+    cinemistou-tmdb = {
+      file = tmdbSecretFile;
+      owner = "app-manager";
+      group = "users";
+      mode = "0400";
+    };
+  };
+
+  environment.systemPackages = [
+    cinemistouMedia
+    cinemistouRatings
+  ];
 
   security.sudo.extraRules = [
     {
@@ -40,6 +103,10 @@ in
       commands = [
         {
           command = "${cinemistouMediaInner}/bin/cinemistou-media-inner";
+          options = [ "NOPASSWD" ];
+        }
+        {
+          command = "${cinemistouRatingsInner}/bin/cinemistou-ratings-inner";
           options = [ "NOPASSWD" ];
         }
       ];
