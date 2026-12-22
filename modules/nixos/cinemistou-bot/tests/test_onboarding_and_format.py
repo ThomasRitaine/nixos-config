@@ -609,6 +609,10 @@ class TestOnboardingStateMachine(unittest.TestCase):
         res = self.svc._grab({"requester_id": uid, "candidate_token": cand_tok})
         self.assertEqual(res["status"], "awaiting_approval")
         self.ntfy.notify_approval.assert_called_once()
+        ap_title, ap_user, ap_summary, _ap_url, _dn_url = self.ntfy.notify_approval.call_args[0]
+        self.assertEqual(ap_title, "Long Show S04")
+        self.assertEqual(ap_user, "Alice")
+        self.assertTrue(ap_summary.startswith("S04 — 10 eps ("))
 
         sonarr = mock.Mock()
         sonarr.get_series_by_tvdb.return_value = {
@@ -629,6 +633,151 @@ class TestOnboardingStateMachine(unittest.TestCase):
         self.assertTrue(lib["exists"])
         self.assertEqual(sorted(lib["audio_languages"]), ["eng", "fra"])
         sonarr.get_episode_files.assert_called_once_with(7)
+
+    def test_approval_and_action_include_scope_labels(self) -> None:
+        uid = "+33600000025"
+        self.db.add_user(uid, "Alice", "wa")
+        with mock.patch("reqd._free_disk_gb", return_value=500.0):
+            # 1. Single-episode approval uses "S04E02" and singular "1 ep".
+            ep_tok = self.db.mint_candidates(
+                requester_id=uid,
+                media_type="series",
+                external_id=1001,
+                arr_id=8,
+                title="Ep Show",
+                year=2022,
+                original_lang="eng",
+                requested_lang="original",
+                season_number=4,
+                seasons_count=1,
+                candidates=[
+                    {
+                        "size_gb": 1.5,
+                        "episode_count": 1,
+                        "audio_class": "original",
+                        "seeders": 30,
+                        "needs_downscale": False,
+                        "requires_approval": True,
+                        "_target": {"episode_number": 2},
+                        "_grab": {"guid": "ep-g1", "info_hash": "ep-h1", "download_url": ""},
+                    }
+                ],
+            )[0]
+            self.ntfy.notify_approval.reset_mock()
+            res_ep = self.svc._grab({"requester_id": uid, "candidate_token": ep_tok})
+            self.assertEqual(res_ep["status"], "awaiting_approval")
+            ap_title, _user, ap_summary, _ap_url, _dn_url = self.ntfy.notify_approval.call_args[0]
+            self.assertEqual(ap_title, "Ep Show S04E02")
+            self.assertTrue(ap_summary.startswith("S04E02 — 1 ep ("))
+
+            # 2. Movie approval omits season scope and uses "movie (".
+            mv_tok = self.db.mint_candidates(
+                requester_id=uid,
+                media_type="movie",
+                external_id=1002,
+                arr_id=9,
+                title="Huge Movie",
+                year=2024,
+                original_lang="eng",
+                requested_lang="original",
+                season_number=None,
+                seasons_count=1,
+                candidates=[
+                    {
+                        "size_gb": 45.0,
+                        "episode_count": 1,
+                        "audio_class": "original",
+                        "seeders": 40,
+                        "needs_downscale": False,
+                        "requires_approval": True,
+                        "_grab": {"guid": "mv-g1", "info_hash": "mv-h1", "download_url": ""},
+                    }
+                ],
+            )[0]
+            self.ntfy.notify_approval.reset_mock()
+            res_mv = self.svc._grab({"requester_id": uid, "candidate_token": mv_tok})
+            self.assertEqual(res_mv["status"], "awaiting_approval")
+            mv_title, _user, mv_summary, _ap_url, _dn_url = self.ntfy.notify_approval.call_args[0]
+            self.assertEqual(mv_title, "Huge Movie")
+            self.assertTrue(mv_summary.startswith("movie ("))
+
+            # 3. _approval_action approve includes S04 in notify_request and queued WA notification.
+            s_tok = self.db.mint_candidates(
+                requester_id=uid,
+                media_type="series",
+                external_id=1003,
+                arr_id=10,
+                title="Banshee",
+                year=2013,
+                original_lang="eng",
+                requested_lang="original",
+                season_number=4,
+                seasons_count=1,
+                candidates=[
+                    {
+                        "size_gb": 12.2,
+                        "episode_count": 8,
+                        "audio_class": "multi_vff",
+                        "seeders": 131,
+                        "needs_downscale": False,
+                        "requires_approval": True,
+                        "_grab": {"guid": "b-g4", "info_hash": "b-h4", "download_url": ""},
+                    }
+                ],
+            )[0]
+            self.ntfy.notify_approval.reset_mock()
+            res_s4 = self.svc._grab({"requester_id": uid, "candidate_token": s_tok})
+            self.assertEqual(res_s4["status"], "awaiting_approval")
+            _t, _u, _s, ap_url, _dn_url = self.ntfy.notify_approval.call_args[0]
+            approve_tok = ap_url.rsplit("/", 1)[1]
+
+            self.ntfy.notify_request.reset_mock()
+            with mock.patch.object(self.svc, "_enqueue_candidate") as enq_mock:
+                r_app = self.svc._approval_action({"token": approve_tok})
+            enq_mock.assert_called_once()
+            self.assertTrue(r_app["ok"])
+            self.assertEqual(r_app["title"], "Banshee")
+            self.ntfy.notify_request.assert_called_once_with(
+                "approved", "Banshee S04", 2013, "multi_vff", 12.2, 131
+            )
+            notifs = [n for n in self.db.list_pending_notifications(limit=20) if n["request_id"] == res_s4["request_id"]]
+            self.assertEqual(len(notifs), 1)
+            self.assertIn("Banshee S04 (2013)", notifs[0]["message_text"])
+
+            # 4. _approval_action deny includes S04 in queued WA notification.
+            s3_tok = self.db.mint_candidates(
+                requester_id=uid,
+                media_type="series",
+                external_id=1003,
+                arr_id=10,
+                title="Banshee",
+                year=2013,
+                original_lang="eng",
+                requested_lang="original",
+                season_number=3,
+                seasons_count=1,
+                candidates=[
+                    {
+                        "size_gb": 13.0,
+                        "episode_count": 10,
+                        "audio_class": "multi_vff",
+                        "seeders": 128,
+                        "needs_downscale": False,
+                        "requires_approval": True,
+                        "_grab": {"guid": "b-g3", "info_hash": "b-h3", "download_url": ""},
+                    }
+                ],
+            )[0]
+            self.ntfy.notify_approval.reset_mock()
+            res_s3 = self.svc._grab({"requester_id": uid, "candidate_token": s3_tok})
+            _t, _u, _s, _ap_url, dn_url = self.ntfy.notify_approval.call_args[0]
+            deny_tok = dn_url.rsplit("/", 1)[1]
+            r_deny = self.svc._approval_action({"token": deny_tok})
+            self.assertTrue(r_deny["ok"])
+            self.assertEqual(r_deny["title"], "Banshee")
+            notifs3 = [n for n in self.db.list_pending_notifications(limit=20) if n["request_id"] == res_s3["request_id"]]
+            self.assertEqual(len(notifs3), 1)
+            self.assertIn("Banshee S03 (2013)", notifs3[0]["message_text"])
 
 
 class TestGatewayOnboardingIntegration(unittest.TestCase):

@@ -436,6 +436,24 @@ def _normalize_lookup_series(item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _format_req_scope(
+    media_type: str,
+    season_number: int | None,
+    target_ep: int | None = None,
+) -> str:
+    if media_type != "series" or season_number is None:
+        return ""
+    if target_ep is not None:
+        return f"S{int(season_number):02d}E{int(target_ep):02d}"
+    return f"S{int(season_number):02d}"
+
+
+def _format_req_title(req: dict[str, Any], target_ep: int | None = None) -> str:
+    title = str(req.get("title") or "")
+    scope = _format_req_scope(str(req.get("media_type") or ""), req.get("season_number"), target_ep)
+    return f"{title} {scope}" if scope else title
+
+
 class ReqService:
     def __init__(
         self,
@@ -981,9 +999,17 @@ class ReqService:
             )
             approve_tok, deny_tok = self.db.create_approval_pair(int(req["id"]))
             base = self.secrets.bot_public_base_url()
-            summary = f"{cand['episode_count']} eps ({size_gb:.1f} GB, {cand['audio_class']}, {cand['seeders']}s)"
+            scope = _format_req_scope(str(req["media_type"]), req.get("season_number"), target_ep)
+            req_title = _format_req_title(req, target_ep)
+            if req["media_type"] == "movie":
+                summary = f"movie ({size_gb:.1f} GB, {cand['audio_class']}, {cand['seeders']}s)"
+            else:
+                ep_cnt = int(cand["episode_count"])
+                ep_unit = "ep" if ep_cnt == 1 else "eps"
+                prefix = f"{scope} — " if scope else ""
+                summary = f"{prefix}{ep_cnt} {ep_unit} ({size_gb:.1f} GB, {cand['audio_class']}, {cand['seeders']}s)"
             self.ntfy.notify_approval(
-                req["title"],
+                req_title,
                 user_label,
                 summary,
                 f"{base}/admin/action/{approve_tok}",
@@ -1019,9 +1045,10 @@ class ReqService:
             self.ntfy.notify_alert("Cinemistou Enqueue Failed", f"{req['title']}: {exc}")
             raise
 
+        req_title = _format_req_title(req, target_ep)
         self.ntfy.notify_request(
             user_label,
-            req["title"],
+            req_title,
             req["year"],
             cand["audio_class"],
             size_gb,
@@ -1283,13 +1310,16 @@ class ReqService:
         req = self.db.get_request(req_id)
         if not req:
             return {"ok": False, "error": "request_missing"}
+        target_ep_raw = ((req.get("candidate") or {}).get("_target") or {}).get("episode_number")
+        target_ep = int(target_ep_raw) if target_ep_raw is not None else None
+        req_title = _format_req_title(req, target_ep)
         if consumed["action"] == "approve":
             try:
                 self._enqueue_candidate(req_id, req["candidate"])
                 self.db.update_request(req_id, status="downloading")
                 self.ntfy.notify_request(
                     "approved",
-                    req["title"],
+                    req_title,
                     req["year"],
                     req["candidate"]["audio_class"],
                     float(req["candidate"]["size_gb"]),
@@ -1299,18 +1329,18 @@ class ReqService:
                 for sub in req.get("subscribers") or []:
                     self.db.enqueue_notification(
                         sub,
-                        f"Bonne nouvelle ! Ta demande pour {req['title']}{yr} a été approuvée par Thomas et est en cours de téléchargement. Je te préviens dès qu'elle est prête sur Cinemistou.",
+                        f"Bonne nouvelle ! Ta demande pour {req_title}{yr} a été approuvée par Thomas et est en cours de téléchargement. Je te préviens dès qu'elle est prête sur Cinemistou.",
                         request_id=req_id,
                         kind="approved",
                     )
             except Exception as exc:
                 self.db.update_request(req_id, status="failed", error=str(exc))
-                self.ntfy.notify_alert("Cinemistou Approved Grab Failed", f"{req['title']}: {exc}")
+                self.ntfy.notify_alert("Cinemistou Approved Grab Failed", f"{req_title}: {exc}")
                 yr = f" ({req['year']})" if req.get("year") else ""
                 for sub in req.get("subscribers") or []:
                     self.db.enqueue_notification(
                         sub,
-                        f"Désolé, impossible de lancer le téléchargement de {req['title']}{yr} après approbation. Thomas a été prévenu.",
+                        f"Désolé, impossible de lancer le téléchargement de {req_title}{yr} après approbation. Thomas a été prévenu.",
                         request_id=req_id,
                         kind="failed",
                     )
@@ -1320,7 +1350,7 @@ class ReqService:
             for sub in req.get("subscribers") or []:
                 self.db.enqueue_notification(
                     sub,
-                    f"Désolé, ta demande pour {req['title']}{yr} n'a pas été approuvée pour le moment. N'hésite pas à voir directement avec Thomas.",
+                    f"Désolé, ta demande pour {req_title}{yr} n'a pas été approuvée pour le moment. N'hésite pas à voir directement avec Thomas.",
                     request_id=req_id,
                     kind="denied",
                 )

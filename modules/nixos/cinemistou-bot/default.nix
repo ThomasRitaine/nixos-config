@@ -242,6 +242,7 @@ in
         "PERSONAL_MEMORY_DISABLE_HOOK=1"
         "GATEWAY_HOST=127.0.0.1"
         "GATEWAY_PORT=8788"
+        "ADMIN_CORS_ORIGIN=https://ntfy.thomas.ritaine.com"
       ];
       EnvironmentFile =
         lib.optionals hasChannelSecret [ config.age.secrets.cinemistou-bot-channel.path ]

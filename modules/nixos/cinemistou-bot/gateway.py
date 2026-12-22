@@ -5,7 +5,7 @@ Serves:
 - GET/HEAD /, /privacy, /data-deletion, /healthz
 - GET /webhook/whatsapp  (Meta verification challenge; never logs query strings)
 - POST /webhook/whatsapp (raw-byte HMAC-SHA256, wamid dedup, <250ms 200 OK async dispatch)
-- POST /admin/action/<token> (single-use 256-bit ntfy approval gate; GET returns 404)
+- POST /admin/action/<token> (single-use 256-bit ntfy approval gate; GET/HEAD return 404; OPTIONS preflight when ADMIN_CORS_ORIGIN is set)
 Plus a background poller delivering queued ready/denied/failed updates and hour-22 nudges
 strictly inside the free 24h WhatsApp customer service window.
 """
@@ -350,12 +350,14 @@ class GatewayState:
         runner: AgyRunner,
         rpc_fn: Callable[[str, dict[str, Any]], Any] = rpc_call,
         executor_workers: int = 4,
+        admin_cors_origin: str = "",
     ) -> None:
         self.verify_token = verify_token
         self.app_secret = app_secret
         self.adapter = adapter
         self.runner = runner
         self.rpc_fn = rpc_fn
+        self.admin_cors_origin = admin_cors_origin.strip().rstrip("/")
         self.executor = ThreadPoolExecutor(max_workers=executor_workers)
         self._user_locks_guard = threading.Lock()
         self._user_locks: dict[str, threading.Lock] = {}
@@ -507,14 +509,38 @@ def _make_handler(state: GatewayState) -> type[BaseHTTPRequestHandler]:
                 path = "/admin/action/<redacted>"
             sys.stderr.write(f"[gateway] {self.command} {path}\n")
 
-        def _send(self, code: int, body: bytes, content_type: str, *, head_only: bool = False) -> None:
+        def _admin_cors_headers(self, path: str) -> list[tuple[str, str]]:
+            allowed = state.admin_cors_origin
+            if not allowed or not path.startswith("/admin/action/"):
+                return []
+            headers = [("Vary", "Origin")]
+            req_origin = (self.headers.get("Origin") or "").strip()
+            if req_origin == allowed:
+                headers.append(("Access-Control-Allow-Origin", allowed))
+            return headers
+
+        def _send(
+            self,
+            code: int,
+            body: bytes,
+            content_type: str,
+            *,
+            head_only: bool = False,
+            extra_headers: tuple[tuple[str, str], ...] = (),
+        ) -> None:
+            path = urllib.parse.urlsplit(self.path).path
             self.send_response(code)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(body)))
-            no_store = "/webhook/" in self.path or "/admin/" in self.path
+            if code != 204:
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+            no_store = "/webhook/" in path or "/admin/" in path
             self.send_header("Cache-Control", "no-store" if no_store else "public, max-age=300")
+            for k, v in self._admin_cors_headers(path):
+                self.send_header(k, v)
+            for k, v in extra_headers:
+                self.send_header(k, v)
             self.end_headers()
-            if not head_only:
+            if not head_only and code != 204:
                 self.wfile.write(body)
 
         def _handle_get_or_head(self, *, head_only: bool) -> None:
@@ -550,6 +576,27 @@ def _make_handler(state: GatewayState) -> type[BaseHTTPRequestHandler]:
 
         def do_HEAD(self) -> None:
             self._handle_get_or_head(head_only=True)
+
+        def do_OPTIONS(self) -> None:
+            path = urllib.parse.urlsplit(self.path).path.rstrip("/") or "/"
+            if not ADMIN_TOKEN_RE.match(path):
+                self._send(404, b"not found", "text/plain; charset=utf-8")
+                return
+            allowed = state.admin_cors_origin
+            req_origin = (self.headers.get("Origin") or "").strip()
+            if not allowed or req_origin != allowed:
+                self._send(403, b"forbidden", "text/plain; charset=utf-8")
+                return
+            self._send(
+                204,
+                b"",
+                "text/plain; charset=utf-8",
+                extra_headers=(
+                    ("Access-Control-Allow-Methods", "POST, OPTIONS"),
+                    ("Access-Control-Allow-Headers", "Content-Type"),
+                    ("Access-Control-Max-Age", "86400"),
+                ),
+            )
 
         def _read_request_body(self) -> tuple[int | None, bytes]:
             te_headers = self.headers.get_all("Transfer-Encoding") or []
@@ -734,12 +781,14 @@ def _build_default_state() -> GatewayState:
         alert_admin_fn=_alert_admin,
     )
     runner = AgyRunner()
+    admin_cors_origin = os.environ.get("ADMIN_CORS_ORIGIN", "").strip().rstrip("/")
     return GatewayState(
         verify_token=verify_token,
         app_secret=app_secret,
         adapter=adapter,
         runner=runner,
         rpc_fn=rpc_call,
+        admin_cors_origin=admin_cors_origin,
     )
 
 
