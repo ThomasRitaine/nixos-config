@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import collections
 import http.client
 import json
@@ -42,11 +43,11 @@ GENRE_FAMILY = 10751
 
 BLOCK_UNRATED_ALL = [
     "Movie",
+    "Trailer",
     "Series",
-    "Season",
-    "Episode",
     "LiveTvChannel",
     "LiveTvProgram",
+    "ChannelContent",
 ]
 
 TIERS: dict[str, dict[str, Any]] = {
@@ -88,6 +89,12 @@ TEMPLATE_PROFILES: tuple[tuple[str, str], ...] = (
     ("template-kids-6", "kids-6"),
     ("template-kids-10", "kids-10"),
     ("template-teens-12", "teens-12"),
+)
+
+JFA_PROFILE_SPECS: tuple[tuple[str, str, str], ...] = (
+    ("Kids 6+", "template-kids-6", "kids-6"),
+    ("Kids 10+", "template-kids-10", "kids-10"),
+    ("Teens 12+", "template-teens-12", "teens-12"),
 )
 
 _UNRATED_TOKENS = frozenset(
@@ -675,26 +682,32 @@ def resolve_container_ip(
     raise RuntimeError(f"No IPv4 address found for container '{container}'")
 
 
-def _parse_jfa_jellyfin_creds(path: Path) -> tuple[str, str]:
+def _parse_jfa_ini(path: Path) -> dict[str, dict[str, str]]:
     if not path.is_file():
-        return "", ""
+        return {}
     section = ""
-    vals: dict[str, str] = {}
+    out: dict[str, dict[str, str]] = {}
     for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
         line = raw.strip()
         if not line or line.startswith(("#", ";")):
             continue
         if line.startswith("[") and line.endswith("]"):
             section = line[1:-1].strip().lower()
+            out.setdefault(section, {})
             continue
-        if section == "jellyfin" and "=" in line:
+        if "=" in line:
             k, v = line.split("=", 1)
             k = k.strip().lower()
             v = v.strip()
             if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"', "`"):
                 v = v[1:-1]
-            vals[k] = v
-    return vals.get("username", ""), vals.get("password", "")
+            out.setdefault(section, {})[k] = v
+    return out
+
+
+def _parse_jfa_jellyfin_creds(path: Path) -> tuple[str, str]:
+    jf = _parse_jfa_ini(path).get("jellyfin") or {}
+    return jf.get("username", ""), jf.get("password", "")
 
 
 def build_updated_item_dto(
@@ -929,6 +942,111 @@ class JellyfinAdminClient:
             method="POST",
             payload=policy,
         )
+
+
+class JfaGoAdminClient:
+    """Minimal jfa-go admin API client for managing invite/account age-tier profiles."""
+
+    def __init__(
+        self,
+        *,
+        base_url: str | None = None,
+        jfa_config_path: Path = DEFAULT_JFA_CONFIG,
+        timeout: float = 20.0,
+    ) -> None:
+        self._explicit_base_url = base_url.rstrip("/") if base_url else ""
+        self._jfa_config_path = jfa_config_path
+        self._timeout = timeout
+        self._token = ""
+
+    def _cfg(self) -> tuple[str, str, str, str]:
+        ini = _parse_jfa_ini(self._jfa_config_path)
+        ui = ini.get("ui") or {}
+        jf = ini.get("jellyfin") or {}
+        port = str(ui.get("port") or "8056").strip()
+        url_base = "/" + str(ui.get("url_base", "/accounts")).strip("/")
+        if url_base == "/":
+            url_base = ""
+        username = str(jf.get("username") or "").strip()
+        password = str(jf.get("password") or "")
+        return port, url_base, username, password
+
+    def _base_url(self) -> str:
+        if self._explicit_base_url:
+            return self._explicit_base_url
+        env_url = os.environ.get("JFA_GO_URL", "").strip().rstrip("/")
+        if env_url:
+            return env_url
+        port, url_base, _, _ = self._cfg()
+        ip = resolve_container_ip("jfa-go", ("traefik", "cinemistou_default"))
+        return f"http://{ip}:{port}{url_base}"
+
+    def _login(self) -> str:
+        _, _, username, password = self._cfg()
+        if not username or not password:
+            raise RuntimeError("Missing jfa-go [jellyfin] credentials in config.ini")
+        creds = base64.b64encode(f"{username}:{password}".encode("utf-8")).decode("ascii")
+        data = (
+            _http_json(
+                f"{self._base_url()}/token/login",
+                headers={"Authorization": f"Basic {creds}"},
+                timeout=self._timeout,
+            )
+            or {}
+        )
+        tok = str(data.get("token") or "").strip()
+        if not tok:
+            raise RuntimeError("jfa-go /token/login returned no token")
+        self._token = tok
+        return tok
+
+    def _request(self, path: str, *, method: str = "GET", payload: Any = None) -> Any:
+        tok = self._token or self._login()
+        url = f"{self._base_url()}{path}"
+        headers = {"Authorization": f"Bearer {tok}"}
+        try:
+            return _http_json(url, method=method, headers=headers, payload=payload, timeout=self._timeout)
+        except urllib.error.HTTPError as exc:
+            if exc.code != 401:
+                exc.close()
+                raise
+            exc.close()
+            tok = self._login()
+            headers = {"Authorization": f"Bearer {tok}"}
+            return _http_json(url, method=method, headers=headers, payload=payload, timeout=self._timeout)
+
+    def list_profiles(self) -> dict[str, Any]:
+        return dict(self._request("/profiles", method="GET") or {})
+
+    def get_raw_profile(self, name: str) -> dict[str, Any]:
+        encoded = urllib.parse.quote(name, safe="")
+        return dict(self._request(f"/profiles/raw/{encoded}", method="GET") or {})
+
+    def delete_profile(self, name: str) -> None:
+        resp = self._request("/profiles", method="DELETE", payload={"name": name})
+        if isinstance(resp, dict) and resp.get("success") is False:
+            raise RuntimeError(f"jfa-go refused to delete profile '{name}'")
+
+    def create_profile(
+        self,
+        name: str,
+        user_id: str,
+        *,
+        homescreen: bool = False,
+        jellyseerr: bool = False,
+    ) -> None:
+        resp = self._request(
+            "/profiles",
+            method="POST",
+            payload={
+                "name": name,
+                "id": user_id,
+                "homescreen": bool(homescreen),
+                "jellyseerr": bool(jellyseerr),
+            },
+        )
+        if isinstance(resp, dict) and resp.get("success") is False:
+            raise RuntimeError(f"jfa-go refused to create profile '{name}'")
 
 
 def _sqlite_ro(path: Path) -> sqlite3.Connection:
@@ -1314,7 +1432,7 @@ def _ensure_tier_on_user(
     pol = build_tier_policy(user.get("Policy") or {}, tier_name, folder_ids)
     if is_template:
         pol["IsHidden"] = True
-        pol["IsDisabled"] = True
+        pol["IsDisabled"] = False
         pol["IsAdministrator"] = False
     mode = "APPLY" if apply else "DRY-RUN"
     print(
@@ -1340,9 +1458,12 @@ def cmd_profiles(args: argparse.Namespace) -> int:
                 created_new = True
                 print(f"[APPLY] Created template user {uname} (id={u.get('Id')})")
             else:
+                pol = build_tier_policy({}, tier_name, folder_ids)
                 print(
-                    f"[DRY-RUN] Would create hidden disabled template user {uname} "
-                    f"(tier={tier_name}, folders={[folder_ids[k] for k in TIERS[tier_name]['folder_names'] if k in folder_ids]})"
+                    f"[DRY-RUN] Would create hidden template user {uname} "
+                    f"(tier={tier_name}, max={pol['MaxParentalRating']}, "
+                    f"blockUnrated={len(pol['BlockUnratedItems'])}, "
+                    f"liveTv={pol['EnableLiveTvAccess']}, folders={pol['EnabledFolders']})"
                 )
                 continue
         try:
@@ -1355,6 +1476,118 @@ def cmd_profiles(args: argparse.Namespace) -> int:
                     file=sys.stderr,
                 )
             raise
+    return 0
+
+
+def cmd_jfa_profiles(args: argparse.Namespace) -> int:
+    jf = JellyfinAdminClient()
+    jfa = JfaGoAdminClient()
+    users = {str(u.get("Name") or "").lower(): u for u in jf.list_users()}
+
+    validated: list[tuple[str, str, str, str, int]] = []
+    for profile_name, template_user, tier_name in JFA_PROFILE_SPECS:
+        u = users.get(template_user.lower())
+        if u is None:
+            print(
+                f"ERROR: Template user '{template_user}' not found in Jellyfin. "
+                "Run 'cinemistou-ratings profiles --apply' first.",
+                file=sys.stderr,
+            )
+            return 1
+        uid = str(u.get("Id") or "").strip()
+        if not uid:
+            print(
+                f"ERROR: Template user '{template_user}' has no Id in Jellyfin.",
+                file=sys.stderr,
+            )
+            return 1
+        pol = u.get("Policy") or {}
+        expected_max = TIERS[tier_name]["max_parental_rating"]
+        block_items = list(pol.get("BlockUnratedItems") or [])
+        invalid_unrated = sorted({"Season", "Episode"} & set(block_items))
+        issues: list[str] = []
+        if pol.get("MaxParentalRating") != expected_max:
+            issues.append(f"MaxParentalRating={pol.get('MaxParentalRating')!r} (expected {expected_max!r})")
+        if bool(pol.get("IsDisabled", False)):
+            issues.append("IsDisabled=True (jfa-go copies it verbatim and would disable accounts)")
+        if bool(pol.get("IsAdministrator", False)):
+            issues.append("IsAdministrator=True")
+        if bool(pol.get("EnableLiveTvAccess", False)):
+            issues.append("EnableLiveTvAccess=True")
+        if not block_items:
+            issues.append("BlockUnratedItems is empty")
+        if invalid_unrated:
+            issues.append(f"invalid BlockUnratedItems={invalid_unrated}")
+        if issues:
+            print(
+                f"ERROR: Template user '{template_user}' is misconfigured ({'; '.join(issues)}). "
+                "Run 'cinemistou-ratings profiles --apply' first.",
+                file=sys.stderr,
+            )
+            return 1
+        validated.append((profile_name, template_user, tier_name, uid, expected_max))
+
+    listing = jfa.list_profiles() or {}
+    existing_profiles = listing.get("profiles") or {}
+    default_profile = str(listing.get("default_profile") or "")
+
+    for profile_name, _, _, _, _ in validated:
+        if default_profile and profile_name == default_profile and not args.allow_default:
+            print(
+                f"ERROR: Refusing to replace jfa-go default profile '{profile_name}' without --allow-default.",
+                file=sys.stderr,
+            )
+            return 2
+
+    mode = "APPLY" if args.apply else "DRY-RUN"
+    for profile_name, template_user, tier_name, uid, expected_max in validated:
+        action = "replace" if profile_name in existing_profiles else "create"
+        print(
+            f"[{mode}] Would {action} jfa-go profile '{profile_name}' from {template_user} "
+            f"(tier={tier_name}, id={uid}, max={expected_max})"
+            if not args.apply
+            else f"[{mode}] Syncing jfa-go profile '{profile_name}' ({action}) from {template_user} "
+            f"(tier={tier_name}, id={uid}, max={expected_max})"
+        )
+        if not args.apply:
+            continue
+        if args.allow_default and default_profile and profile_name == default_profile:
+            print(
+                f"WARNING: Replacing default jfa-go profile '{profile_name}'; "
+                "re-select the default profile in jfa-go afterward.",
+                file=sys.stderr,
+            )
+        if profile_name in existing_profiles:
+            jfa.delete_profile(profile_name)
+        jfa.create_profile(profile_name, uid, homescreen=False, jellyseerr=False)
+        raw = jfa.get_raw_profile(profile_name) or {}
+        saved_pol = raw.get("policy") or {}
+        saved_block = list(saved_pol.get("BlockUnratedItems") or [])
+        verify_issues: list[str] = []
+        if saved_pol.get("MaxParentalRating") != expected_max:
+            verify_issues.append(
+                f"MaxParentalRating={saved_pol.get('MaxParentalRating')!r} (expected {expected_max!r})"
+            )
+        if bool(saved_pol.get("IsDisabled", False)):
+            verify_issues.append("IsDisabled=True")
+        if bool(saved_pol.get("IsAdministrator", False)):
+            verify_issues.append("IsAdministrator=True")
+        if bool(saved_pol.get("EnableLiveTvAccess", False)):
+            verify_issues.append("EnableLiveTvAccess=True")
+        if not saved_block:
+            verify_issues.append("BlockUnratedItems is empty")
+        if verify_issues:
+            print(
+                f"ERROR: Post-create verification failed for jfa-go profile '{profile_name}': "
+                f"{'; '.join(verify_issues)}",
+                file=sys.stderr,
+            )
+            return 1
+        print(
+            f"[APPLY] Verified jfa-go profile '{profile_name}': "
+            f"max={saved_pol.get('MaxParentalRating')} disabled={bool(saved_pol.get('IsDisabled', False))} "
+            f"liveTv={bool(saved_pol.get('EnableLiveTvAccess', False))} blockUnrated={len(saved_block)}"
+        )
     return 0
 
 
@@ -1398,9 +1631,14 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--json", action="store_true")
     ps.set_defaults(func=cmd_sync)
 
-    pp = sub.add_parser("profiles", help="Create/update hidden disabled template users for jfa-go import.")
+    pp = sub.add_parser("profiles", help="Create/update hidden template users for jfa-go import.")
     pp.add_argument("--apply", action="store_true")
     pp.set_defaults(func=cmd_profiles)
+
+    pj = sub.add_parser("jfa-profiles", help="Create/update jfa-go profiles from Jellyfin template users.")
+    pj.add_argument("--apply", action="store_true")
+    pj.add_argument("--allow-default", action="store_true")
+    pj.set_defaults(func=cmd_jfa_profiles)
 
     pu = sub.add_parser("set-user", help="Apply an age tier preset to an existing Jellyfin user.")
     pu.add_argument("username")
