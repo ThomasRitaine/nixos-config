@@ -1590,6 +1590,32 @@ class TestWorkerAndHRInvariant(unittest.TestCase):
             self.assertIsNone(qbt_real.find_torrent_by_hash("A" * 40))
             self.assertIsNone(qbt_real.find_torrent_by_hash("not-a-hash"))
 
+    def test_qbt_docker_curl_passes_inner_timeouts(self) -> None:
+        qbt = QBittorrentClient()
+        with mock.patch("clients.subprocess.run") as run_mock:
+            run_mock.return_value = subprocess.CompletedProcess(["curl"], 0, stdout=b"{}", stderr=b"")
+            qbt._docker_curl(["http://127.0.0.1:8080/api/v2/transfer/info"])
+            cmd = run_mock.call_args.args[0]
+            self.assertEqual(cmd[:8], ["docker", "exec", "-i", "qbittorrent", "curl", "-fsS", "--connect-timeout", "5"])
+            self.assertEqual(cmd[8:10], ["--max-time", "28"])
+
+            run_mock.return_value = subprocess.CompletedProcess(["curl"], 0, stdout=b"Ok.\n200", stderr=b"")
+            qbt._docker_curl_status(["http://127.0.0.1:8080/api/v2/torrents/add"])
+            cmd_status = run_mock.call_args.args[0]
+            self.assertEqual(
+                cmd_status[:10],
+                ["docker", "exec", "-i", "qbittorrent", "curl", "-sS", "--connect-timeout", "5", "--max-time", "28"],
+            )
+
+            run_mock.return_value = subprocess.CompletedProcess(["curl"], 0, stdout=b"{}", stderr=b"")
+            qbt._docker_curl(["http://127.0.0.1:8080/api/v2/transfer/info"], timeout=2.0)
+            cmd_short = run_mock.call_args.args[0]
+            self.assertEqual(cmd_short[6:10], ["--connect-timeout", "2", "--max-time", "2"])
+
+            qbt._docker_curl(["http://127.0.0.1:8080/api/v2/transfer/info"], timeout=0.5)
+            cmd_tiny = run_mock.call_args.args[0]
+            self.assertEqual(cmd_tiny[6:10], ["--connect-timeout", "1", "--max-time", "1"])
+
     def test_prowlarr_blocks_file_and_loopback_redirects(self) -> None:
         import io
         import socket

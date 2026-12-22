@@ -61,7 +61,17 @@ in
   boot.loader.systemd-boot.enable = true;
   boot.loader.efi.canTouchEfiVariables = false;
 
-  boot.kernel.sysctl."vm.swappiness" = 10;
+  boot.kernel.sysctl = {
+    "vm.swappiness" = 10;
+    # Cap host-wide dirty page cache to absolute bytes rather than Linux's
+    # default 10%/20% ratios (~6.3 GiB / ~12.5 GiB on 64 GiB RAM). Otherwise a
+    # container with an io.max write cap (e.g. qBittorrent at 10 MB/s) can queue
+    # ~9 GiB of dirty pages and wedge syncfs("/nix/store") during nixos-rebuild
+    # switch for 15-30+ minutes. Setting *_bytes zeroes *_ratio automatically;
+    # do not configure vm.dirty_ratio or vm.dirty_background_ratio alongside these.
+    "vm.dirty_background_bytes" = 67108864; # 64 MiB
+    "vm.dirty_bytes" = 268435456; # 256 MiB
+  };
 
   # rclone runs inside Docker (liveRestore = false) and can fail fusermount3 with
   # EBUSY while jellyfin/sonarr/radarr/bazarr are stopping, leaving media-s3 in

@@ -1209,8 +1209,17 @@ class QBittorrentClient:
     def __init__(self, container: str = "qbittorrent") -> None:
         self.container = container
 
+    @staticmethod
+    def _curl_timeout_args(timeout: float) -> list[str]:
+        # Bound curl inside the container slightly below subprocess.run's timeout so
+        # a stalled qBittorrent API cannot leak orphaned curl processes when host
+        # `docker exec` is killed on timeout.
+        max_time = max(1, int(timeout) - 2) if timeout >= 3.0 else max(1, int(timeout))
+        connect_timeout = min(5, max_time)
+        return ["--connect-timeout", str(connect_timeout), "--max-time", str(max_time)]
+
     def _docker_curl(self, args: list[str], *, stdin_bytes: bytes | None = None, timeout: float = 30.0) -> bytes:
-        cmd = ["docker", "exec", "-i", self.container, "curl", "-fsS", *args]
+        cmd = ["docker", "exec", "-i", self.container, "curl", "-fsS", *self._curl_timeout_args(timeout), *args]
         proc = subprocess.run(cmd, input=stdin_bytes, capture_output=True, timeout=timeout, check=False)
         if proc.returncode != 0:
             err = proc.stderr.decode("utf-8", errors="replace").strip()
@@ -1220,7 +1229,18 @@ class QBittorrentClient:
     def _docker_curl_status(
         self, args: list[str], *, stdin_bytes: bytes | None = None, timeout: float = 30.0
     ) -> tuple[int, bytes]:
-        cmd = ["docker", "exec", "-i", self.container, "curl", "-sS", "-w", "\n%{http_code}", *args]
+        cmd = [
+            "docker",
+            "exec",
+            "-i",
+            self.container,
+            "curl",
+            "-sS",
+            *self._curl_timeout_args(timeout),
+            "-w",
+            "\n%{http_code}",
+            *args,
+        ]
         proc = subprocess.run(cmd, input=stdin_bytes, capture_output=True, timeout=timeout, check=False)
         if proc.returncode != 0:
             err = proc.stderr.decode("utf-8", errors="replace").strip()
