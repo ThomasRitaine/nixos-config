@@ -345,12 +345,16 @@ def _norm_user_text(raw: str) -> str:
     return _WS_NORM_RE.sub(" ", ascii_ish.lower()).strip()
 
 
+def _is_template_jfa_user(user: dict[str, Any]) -> bool:
+    return str(user.get("name") or "").strip().lower().startswith("template-")
+
+
 def match_jfa_users(query: str, users: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Match an enabled jfa-go user by accent-insensitive exact name/label, then tokens/prefix (>=3 chars)."""
     q = _norm_user_text(query)
     if len(q) < 2:
         return []
-    enabled = [u for u in users if not u.get("disabled")]
+    enabled = [u for u in users if not u.get("disabled") and not _is_template_jfa_user(u)]
     exact = [
         u
         for u in enabled
@@ -1919,7 +1923,13 @@ class ReqService:
                     "reply": "Désolé, je n'arrive pas à contacter Cinemistou pour le moment. Réessaie dans quelques minutes.",
                 }
             match = next(
-                (u for u in users if not u.get("disabled") and str(u.get("email") or "").lower() == email),
+                (
+                    u
+                    for u in users
+                    if not u.get("disabled")
+                    and not _is_template_jfa_user(u)
+                    and str(u.get("email") or "").lower() == email
+                ),
                 None,
             )
             if match:

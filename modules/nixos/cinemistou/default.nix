@@ -96,6 +96,34 @@ in
     cinemistouRatings
   ];
 
+  systemd.services = lib.optionalAttrs hasTmdbSecret {
+    cinemistou-ratings-sync = {
+      description = "Sync TMDB parental age ratings for newly added Cinemistou media";
+      after = [ "network-online.target" "docker.service" ];
+      wants = [ "network-online.target" ];
+      serviceConfig = {
+        Type = "oneshot";
+        User = "app-manager";
+        Group = "users";
+        SupplementaryGroups = [ "docker" ];
+        ExecStart = "${cinemistouRatingsInner}/bin/cinemistou-ratings-inner sync --source api --only-missing --apply";
+        MemoryMax = "256M";
+      };
+    };
+  };
+
+  systemd.timers = lib.optionalAttrs hasTmdbSecret {
+    cinemistou-ratings-sync = {
+      description = "Hourly TMDB parental age-rating sync for new Cinemistou media";
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        OnCalendar = "hourly";
+        RandomizedDelaySec = "5m";
+        Persistent = true;
+      };
+    };
+  };
+
   security.sudo.extraRules = [
     {
       users = [ "thomas" ];

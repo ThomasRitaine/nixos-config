@@ -153,6 +153,8 @@ class TestOnboardingStateMachine(unittest.TestCase):
             {"id": "jf-alice", "name": "Alice", "email": "alice@example.com", "admin": False, "disabled": False, "label": ""},
             {"id": "jf-bob", "name": "Bob", "email": "", "admin": False, "disabled": False, "label": "Benoît"},
             {"id": "jf-admin", "name": "Thomas", "email": "thomas@example.com", "admin": True, "disabled": False, "label": ""},
+            {"id": "jf-tpl-a", "name": "template-adult", "email": "", "admin": False, "disabled": False, "label": ""},
+            {"id": "jf-tpl-k6", "name": "template-kids-6", "email": "tpl-kids@example.com", "admin": False, "disabled": False, "label": ""},
         ]
         self.jfa.set_user_email.return_value = True
         self.mailer = mock.Mock()
@@ -180,6 +182,13 @@ class TestOnboardingStateMachine(unittest.TestCase):
         self.assertEqual(mask_email("alice@gmail.com"), "a***@gmail.com")
         hits = match_jfa_users("benoit", self.jfa.list_users())
         self.assertEqual([h["id"] for h in hits], ["jf-bob"])
+        self.assertEqual(match_jfa_users("template", self.jfa.list_users()), [])
+        self.assertEqual(match_jfa_users("kids", self.jfa.list_users()), [])
+        self.svc._onboarding_step({"user_id": "+33600000099", "text": "Salut"})
+        tpl_res = self.svc._onboarding_step({"user_id": "+33600000099", "text": "tpl-kids@example.com"})
+        self.assertFalse(tpl_res["verified"])
+        self.assertIn("identifiant", tpl_res["reply"])
+        self.assertEqual(self.sent_otps, [])
 
     def test_known_email_otp_links_without_jfa_sync(self) -> None:
         uid = "+33600000001"

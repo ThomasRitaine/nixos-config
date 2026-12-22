@@ -49,6 +49,20 @@ BLOCK_UNRATED_ALL = [
     "LiveTvProgram",
     "ChannelContent",
 ]
+VALID_UNRATED_ITEMS = frozenset(
+    {
+        "Movie",
+        "Trailer",
+        "Series",
+        "Music",
+        "Book",
+        "LiveTvChannel",
+        "LiveTvProgram",
+        "ChannelContent",
+        "Other",
+    }
+)
+REQUIRED_BLOCK_UNRATED = frozenset({"Movie", "Series", "LiveTvChannel", "LiveTvProgram"})
 
 TIERS: dict[str, dict[str, Any]] = {
     "kids-6": {
@@ -79,19 +93,23 @@ TIERS: dict[str, dict[str, Any]] = {
         "max_parental_rating": None,
         "block_unrated_items": [],
         "enable_live_tv_access": True,
-        "enable_live_tv_management": None,
+        "enable_live_tv_management": False,
         "enable_all_folders": True,
         "folder_names": (),
     },
 }
 
 TEMPLATE_PROFILES: tuple[tuple[str, str], ...] = (
+    ("template-adult", "adult"),
     ("template-kids-6", "kids-6"),
     ("template-kids-10", "kids-10"),
     ("template-teens-12", "teens-12"),
 )
 
+JFA_DEFAULT_PROFILE = "Adult"
+
 JFA_PROFILE_SPECS: tuple[tuple[str, str, str], ...] = (
+    ("Adult", "template-adult", "adult"),
     ("Kids 6+", "template-kids-6", "kids-6"),
     ("Kids 10+", "template-kids-10", "kids-10"),
     ("Teens 12+", "template-teens-12", "teens-12"),
@@ -793,7 +811,6 @@ class JellyfinAdminClient:
         self._device_id = device_id
         self._timeout = timeout
         self._token = ""
-        self._cached_base_url = ""
         self._admin_user_id = ""
 
     def _base_url(self) -> str:
@@ -1020,7 +1037,11 @@ class JfaGoAdminClient:
             exc.close()
             tok = self._login()
             headers = {"Authorization": f"Bearer {tok}"}
-            return _http_json(url, method=method, headers=headers, payload=payload, timeout=self._timeout)
+            try:
+                return _http_json(url, method=method, headers=headers, payload=payload, timeout=self._timeout)
+            except urllib.error.HTTPError as exc2:
+                exc2.close()
+                raise
 
     def list_profiles(self) -> dict[str, Any]:
         return dict(self._request("/profiles", method="GET") or {})
@@ -1052,6 +1073,11 @@ class JfaGoAdminClient:
         resp = self._request("/profiles", method="POST", payload=payload)
         if isinstance(resp, dict) and resp.get("success") is False:
             raise RuntimeError(f"jfa-go refused to create profile '{name}'")
+
+    def set_default_profile(self, name: str) -> None:
+        resp = self._request("/profiles/default", method="POST", payload={"name": name})
+        if isinstance(resp, dict) and resp.get("success") is False:
+            raise RuntimeError(f"jfa-go refused to set default profile '{name}'")
 
 
 def _sqlite_ro(path: Path) -> sqlite3.Connection:
@@ -1329,11 +1355,27 @@ def cmd_sync(args: argparse.Namespace) -> int:
     results: list[dict[str, Any]] = []
     errors = 0
     applied_count = 0
+    skipped_count = 0
     for it in items:
         pids = it["provider_ids"]
         tmdb_id = pids.get("Tmdb")
         tvdb_id = pids.get("Tvdb")
         imdb_id = pids.get("Imdb")
+        if args.only_missing and not args.force:
+            has_canonical = it["custom_rating"] in CANONICAL_RATINGS
+            clean_official = normalize_malformed_official_rating(it["official_rating"]) is None
+            ov_hit = lookup_override(
+                overrides,
+                media_type=it["media_type"],
+                tmdb_id=tmdb_id,
+                tvdb_id=tvdb_id,
+                imdb_id=imdb_id,
+                name=it["name"],
+            )
+            override_matches = ov_hit is None or str(ov_hit[1]["rating"]) == it["custom_rating"]
+            if has_canonical and clean_official and override_matches:
+                skipped_count += 1
+                continue
         fallback_cert = (
             rad_map.get(tmdb_id or "") if it["media_type"] == "movie" else son_map.get(tvdb_id or "")
         )
@@ -1389,7 +1431,18 @@ def cmd_sync(args: argparse.Namespace) -> int:
         results.append(res)
 
     if args.json:
-        print(json.dumps({"apply": bool(args.apply), "applied_count": applied_count, "items": results}, indent=2, ensure_ascii=False))
+        print(
+            json.dumps(
+                {
+                    "apply": bool(args.apply),
+                    "applied_count": applied_count,
+                    "skipped_count": skipped_count,
+                    "items": results,
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
         return 1 if errors else 0
 
     mode = "APPLY" if args.apply else "DRY-RUN"
@@ -1418,7 +1471,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
     unrated = [r for r in results if r["custom_rating"] is None]
     neg = [r for r in results if r["old_score"] is not None and r["old_score"] < 0]
     print(
-        f"\nSummary: total={len(results)}, unrated={len(unrated)}, "
+        f"\nSummary: total={len(results)}, skipped={skipped_count}, unrated={len(unrated)}, "
         f"needs_review={len(review)}, legacy_negative={len(neg)}, "
         f"applied={applied_count}, errors={errors}"
     )
@@ -1487,9 +1540,11 @@ def cmd_profiles(args: argparse.Namespace) -> int:
 def _validate_tier_policy_dict(
     pol: dict[str, Any],
     *,
-    expected_max: int,
+    tier_name: str,
     expected_folders: list[str],
 ) -> list[str]:
+    spec = TIERS[tier_name]
+    expected_max = spec["max_parental_rating"]
     issues: list[str] = []
     if pol.get("MaxParentalRating") != expected_max:
         issues.append(f"MaxParentalRating={pol.get('MaxParentalRating')!r} (expected {expected_max!r})")
@@ -1497,22 +1552,36 @@ def _validate_tier_policy_dict(
         issues.append("IsDisabled=True (jfa-go copies it verbatim and would disable accounts)")
     if bool(pol.get("IsAdministrator", False)):
         issues.append("IsAdministrator=True")
-    if bool(pol.get("EnableLiveTvAccess", False)):
-        issues.append("EnableLiveTvAccess=True")
+    if bool(pol.get("EnableLiveTvAccess", False)) != bool(spec["enable_live_tv_access"]):
+        issues.append(
+            f"EnableLiveTvAccess={bool(pol.get('EnableLiveTvAccess', False))} "
+            f"(expected {bool(spec['enable_live_tv_access'])})"
+        )
     if bool(pol.get("EnableLiveTvManagement", False)):
         issues.append("EnableLiveTvManagement=True")
-    if bool(pol.get("EnableAllFolders", False)):
-        issues.append("EnableAllFolders=True")
-    actual_folders = {str(x).strip().lower() for x in (pol.get("EnabledFolders") or []) if str(x).strip()}
-    want_folders = {f.strip().lower() for f in expected_folders if f.strip()}
-    if not actual_folders or actual_folders != want_folders:
-        issues.append(f"EnabledFolders={sorted(actual_folders)!r} (expected {sorted(want_folders)!r})")
+    if bool(pol.get("EnableAllFolders", False)) != bool(spec["enable_all_folders"]):
+        issues.append(
+            f"EnableAllFolders={bool(pol.get('EnableAllFolders', False))} "
+            f"(expected {bool(spec['enable_all_folders'])})"
+        )
     block_items = list(pol.get("BlockUnratedItems") or [])
-    if not block_items:
-        issues.append("BlockUnratedItems is empty")
-    invalid_unrated = sorted({"Season", "Episode"} & set(block_items))
-    if invalid_unrated:
-        issues.append(f"invalid BlockUnratedItems={invalid_unrated}")
+    if spec["enable_all_folders"]:
+        if block_items:
+            issues.append(f"BlockUnratedItems={block_items!r} (expected [])")
+    else:
+        actual_folders = {str(x).strip().lower() for x in (pol.get("EnabledFolders") or []) if str(x).strip()}
+        want_folders = {f.strip().lower() for f in expected_folders if f.strip()}
+        if not actual_folders or actual_folders != want_folders:
+            issues.append(f"EnabledFolders={sorted(actual_folders)!r} (expected {sorted(want_folders)!r})")
+        if not block_items:
+            issues.append("BlockUnratedItems is empty")
+        else:
+            invalid_unrated = sorted(set(block_items) - VALID_UNRATED_ITEMS)
+            if invalid_unrated:
+                issues.append(f"invalid BlockUnratedItems={invalid_unrated}")
+            missing_req = sorted(REQUIRED_BLOCK_UNRATED - set(block_items))
+            if missing_req:
+                issues.append(f"missing required BlockUnratedItems={missing_req}")
     return issues
 
 
@@ -1522,16 +1591,19 @@ def cmd_jfa_profiles(args: argparse.Namespace) -> int:
     users = {str(u.get("Name") or "").lower(): u for u in jf.list_users()}
     folder_ids = jf.get_library_folder_ids()
 
-    validated: list[tuple[str, str, str, str, int, list[str]]] = []
+    validated: list[tuple[str, str, str, str, int | None, list[str]]] = []
     for profile_name, template_user, tier_name in JFA_PROFILE_SPECS:
         spec = TIERS[tier_name]
-        missing = [fname for fname in spec["folder_names"] if fname not in folder_ids]
-        if missing:
-            raise RuntimeError(
-                f"Missing required Jellyfin library folders for tier '{tier_name}': {missing} "
-                f"(found: {sorted(folder_ids)})"
-            )
-        expected_folders = [folder_ids[fname] for fname in spec["folder_names"]]
+        if spec["folder_names"]:
+            missing = [fname for fname in spec["folder_names"] if fname not in folder_ids]
+            if missing:
+                raise RuntimeError(
+                    f"Missing required Jellyfin library folders for tier '{tier_name}': {missing} "
+                    f"(found: {sorted(folder_ids)})"
+                )
+            expected_folders = [folder_ids[fname] for fname in spec["folder_names"]]
+        else:
+            expected_folders = []
         u = users.get(template_user.lower())
         if u is None:
             print(
@@ -1551,7 +1623,7 @@ def cmd_jfa_profiles(args: argparse.Namespace) -> int:
         expected_max = spec["max_parental_rating"]
         issues = _validate_tier_policy_dict(
             pol,
-            expected_max=expected_max,
+            tier_name=tier_name,
             expected_folders=expected_folders,
         )
         if issues:
@@ -1572,36 +1644,41 @@ def cmd_jfa_profiles(args: argparse.Namespace) -> int:
         f"default={default_profile or '<none>'}"
     )
 
-    for profile_name, _, _, _, _, _ in validated:
-        if default_profile and profile_name == default_profile and not args.allow_default:
+    managed_names = {p for p, _, _ in JFA_PROFILE_SPECS}
+    if default_profile and default_profile not in managed_names and not args.allow_default:
+        print(
+            f"ERROR: Refusing to replace custom default profile '{default_profile}' "
+            f"with '{JFA_DEFAULT_PROFILE}' without --allow-default.",
+            file=sys.stderr,
+        )
+        return 2
+
+    if not args.apply:
+        for profile_name, template_user, tier_name, uid, expected_max, _ in validated:
+            action = "replace" if profile_name in existing_profiles else "create"
             print(
-                f"ERROR: Refusing to replace jfa-go default profile '{profile_name}' without --allow-default. "
-                "If no adult default profile exists yet, check jfa-go profiles or pass --allow-default.",
-                file=sys.stderr,
+                f"[{mode}] Would {action} jfa-go profile '{profile_name}' from {template_user} "
+                f"(tier={tier_name}, id={uid}, max={expected_max}, homescreen=True)"
             )
-            return 2
+        if default_profile == JFA_DEFAULT_PROFILE:
+            print(f"[{mode}] Default jfa-go profile is already '{JFA_DEFAULT_PROFILE}'")
+        else:
+            print(f"[{mode}] Would set default jfa-go profile to '{JFA_DEFAULT_PROFILE}'")
+        return 0
 
     for profile_name, template_user, tier_name, uid, expected_max, expected_folders in validated:
         action = "replace" if profile_name in existing_profiles else "create"
         print(
-            f"[{mode}] Would {action} jfa-go profile '{profile_name}' from {template_user} "
-            f"(tier={tier_name}, id={uid}, max={expected_max})"
-            if not args.apply
-            else f"[{mode}] Syncing jfa-go profile '{profile_name}' ({action}) from {template_user} "
-            f"(tier={tier_name}, id={uid}, max={expected_max})"
+            f"[{mode}] Syncing jfa-go profile '{profile_name}' ({action}) from {template_user} "
+            f"(tier={tier_name}, id={uid}, max={expected_max}, homescreen=True)"
         )
-        if not args.apply:
-            continue
-        if args.allow_default and default_profile and profile_name == default_profile:
-            print(
-                f"WARNING: Replacing default jfa-go profile '{profile_name}'; "
-                "re-select the default profile in jfa-go afterward.",
-                file=sys.stderr,
-            )
-        jfa.create_profile(profile_name, uid, homescreen=False, jellyseerr=False)
+        jfa.create_profile(profile_name, uid, homescreen=True, jellyseerr=False)
+        if profile_name == JFA_DEFAULT_PROFILE:
+            jfa.set_default_profile(JFA_DEFAULT_PROFILE)
 
         after_profiles = (jfa.list_profiles() or {}).get("profiles") or {}
         entry = after_profiles.get(profile_name)
+        expected_libs = "All" if TIERS[tier_name]["enable_all_folders"] else str(len(expected_folders))
         summary_issues: list[str] = []
         if not isinstance(entry, dict):
             summary_issues.append("missing from GET /profiles")
@@ -1610,7 +1687,6 @@ def cmd_jfa_profiles(args: argparse.Namespace) -> int:
                 summary_issues.append(f"fromUser={entry.get('fromUser')!r} (expected {template_user!r})")
             if bool(entry.get("admin", False)):
                 summary_issues.append("admin=True")
-            expected_libs = str(len(expected_folders))
             if str(entry.get("libraries") or "") != expected_libs:
                 summary_issues.append(f"libraries={entry.get('libraries')!r} (expected {expected_libs!r})")
         if summary_issues:
@@ -1626,7 +1702,7 @@ def cmd_jfa_profiles(args: argparse.Namespace) -> int:
             saved_pol = raw.get("policy") or {}
             verify_issues = _validate_tier_policy_dict(
                 saved_pol,
-                expected_max=expected_max,
+                tier_name=tier_name,
                 expected_folders=expected_folders,
             )
             if verify_issues:
@@ -1638,7 +1714,9 @@ def cmd_jfa_profiles(args: argparse.Namespace) -> int:
                 return 1
             print(
                 f"[APPLY] Verified jfa-go profile '{profile_name}' (raw policy): "
-                f"max={saved_pol.get('MaxParentalRating')} disabled=False liveTv=False "
+                f"max={saved_pol.get('MaxParentalRating')} disabled=False "
+                f"liveTv={bool(saved_pol.get('EnableLiveTvAccess', False))} "
+                f"allFolders={bool(saved_pol.get('EnableAllFolders', False))} "
                 f"folders={sorted(expected_folders)} blockUnrated={len(saved_pol.get('BlockUnratedItems') or [])}"
             )
         else:
@@ -1647,6 +1725,22 @@ def cmd_jfa_profiles(args: argparse.Namespace) -> int:
                 f"(summary: fromUser={template_user}, admin=False, libraries={entry.get('libraries')}; "
                 "/profiles/raw unavailable on this jfa-go version)"
             )
+
+    final_listing = jfa.list_profiles() or {}
+    final_default = str(final_listing.get("default_profile") or "")
+    final_profiles = final_listing.get("profiles") or {}
+    missing_profiles = sorted(managed_names - set(final_profiles))
+    if final_default != JFA_DEFAULT_PROFILE or missing_profiles:
+        print(
+            f"ERROR: Final jfa-go profile check failed: default={final_default!r} "
+            f"(expected {JFA_DEFAULT_PROFILE!r}), missing={missing_profiles}",
+            file=sys.stderr,
+        )
+        return 1
+    print(
+        f"[APPLY] Verified jfa-go default profile='{final_default}' "
+        f"and profiles={sorted(managed_names)}"
+    )
     return 0
 
 
@@ -1685,6 +1779,7 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--overrides", default=None)
     ps.add_argument("--item-id", default=None)
     ps.add_argument("--force", action="store_true")
+    ps.add_argument("--only-missing", action="store_true", help="Skip items that already have a canonical CustomRating, clean OfficialRating, and matching override.")
     ps.add_argument("--allow-fallback-on-error", action="store_true")
     ps.add_argument("--apply", action="store_true")
     ps.add_argument("--json", action="store_true")
