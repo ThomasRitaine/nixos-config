@@ -441,9 +441,11 @@ class TestDtoAndPolicyHelpers(unittest.TestCase):
             err_401 = urllib.error.HTTPError("http://127.0.0.1/accounts/profiles", 401, "Unauthorized", {}, None)
             err_401.close = mock.Mock()
             seen_urls: list[str] = []
+            seen_payloads: list[object] = []
 
             def fake_http(url: str, *, method: str = "GET", headers=None, payload=None, timeout=15.0):
                 seen_urls.append(f"{method} {url}")
+                seen_payloads.append(payload)
                 if url.endswith("/token/login"):
                     return {"token": "tok-new"}
                 if headers and headers.get("Authorization") == "Bearer tok-old":
@@ -455,11 +457,40 @@ class TestDtoAndPolicyHelpers(unittest.TestCase):
                 res = client.list_profiles()
                 self.assertEqual(res, {"default_profile": "", "profiles": {}})
                 client.get_raw_profile("Kids 6+")
+                client.create_profile("Kids 6+", "u-k6", homescreen=False, jellyseerr=False)
             err_401.close.assert_called_once()
             self.assertIn("GET http://127.0.0.1:8056/accounts/profiles/raw/Kids%206%2B", seen_urls)
+            self.assertEqual(
+                seen_payloads[-1],
+                {"name": "Kids 6+", "id": "u-k6", "homescreen": False},
+            )
+
+            # 404 on /profiles/raw returns None (jfa-go 0.6.0); 500 re-raises; both close HTTPError once.
+            err_404 = urllib.error.HTTPError("http://127.0.0.1/accounts/profiles/raw/Kids%206%2B", 404, "Not Found", {}, None)
+            err_404.close = mock.Mock()
+            with mock.patch.object(ratings, "_http_json", side_effect=err_404):
+                self.assertIsNone(client.get_raw_profile("Kids 6+"))
+            err_404.close.assert_called_once()
+
+            err_500 = urllib.error.HTTPError("http://127.0.0.1/accounts/profiles/raw/Kids%206%2B", 500, "Server Error", {}, None)
+            err_500.close = mock.Mock()
+            with mock.patch.object(ratings, "_http_json", side_effect=err_500):
+                with self.assertRaises(urllib.error.HTTPError):
+                    client.get_raw_profile("Kids 6+")
+            err_500.close.assert_called_once()
+
+            # create_profile raises RuntimeError on {"success": False}.
+            with mock.patch.object(ratings, "_http_json", return_value={"success": False}):
+                with self.assertRaises(RuntimeError):
+                    client.create_profile("Kids 6+", "u-k6")
 
     def test_cmd_jfa_profiles_guards_and_apply(self) -> None:
-        def make_template_users(*, disabled_k6: bool = False, omit_t12: bool = False) -> list[dict[str, object]]:
+        def make_template_users(
+            *,
+            disabled_k6: bool = False,
+            all_folders_k6: bool = False,
+            omit_t12: bool = False,
+        ) -> list[dict[str, object]]:
             users = [
                 {
                     "Id": "u-k6",
@@ -469,6 +500,9 @@ class TestDtoAndPolicyHelpers(unittest.TestCase):
                         "IsDisabled": disabled_k6,
                         "IsAdministrator": False,
                         "EnableLiveTvAccess": False,
+                        "EnableLiveTvManagement": False,
+                        "EnableAllFolders": all_folders_k6,
+                        "EnabledFolders": ["fm", "fs"],
                         "BlockUnratedItems": list(ratings.BLOCK_UNRATED_ALL),
                     },
                 },
@@ -480,6 +514,9 @@ class TestDtoAndPolicyHelpers(unittest.TestCase):
                         "IsDisabled": False,
                         "IsAdministrator": False,
                         "EnableLiveTvAccess": False,
+                        "EnableLiveTvManagement": False,
+                        "EnableAllFolders": False,
+                        "EnabledFolders": ["fm", "fs"],
                         "BlockUnratedItems": list(ratings.BLOCK_UNRATED_ALL),
                     },
                 },
@@ -494,61 +531,31 @@ class TestDtoAndPolicyHelpers(unittest.TestCase):
                             "IsDisabled": False,
                             "IsAdministrator": False,
                             "EnableLiveTvAccess": False,
+                            "EnableLiveTvManagement": False,
+                            "EnableAllFolders": False,
+                            "EnabledFolders": ["fm", "fs"],
                             "BlockUnratedItems": list(ratings.BLOCK_UNRATED_ALL),
                         },
                     }
                 )
             return users
 
-        # 1. Missing template user refused.
-        jf_miss = mock.Mock()
-        jf_miss.list_users.return_value = make_template_users(omit_t12=True)
-        jfa_miss = mock.Mock()
-        with (
-            mock.patch.object(ratings, "JellyfinAdminClient", return_value=jf_miss),
-            mock.patch.object(ratings, "JfaGoAdminClient", return_value=jfa_miss),
-        ):
-            self.assertEqual(ratings.main(["jfa-profiles", "--apply"]), 1)
-            jfa_miss.create_profile.assert_not_called()
+        def make_jf(users: list[dict[str, object]], folders: dict[str, str] | None = None) -> mock.Mock:
+            jf = mock.Mock()
+            jf.list_users.return_value = users
+            jf.get_library_folder_ids.return_value = (
+                {"movies": "fm", "shows": "fs"} if folders is None else folders
+            )
+            return jf
 
-        # 2. Disabled template user refused.
-        jf_dis = mock.Mock()
-        jf_dis.list_users.return_value = make_template_users(disabled_k6=True)
-        jfa_dis = mock.Mock()
-        with (
-            mock.patch.object(ratings, "JellyfinAdminClient", return_value=jf_dis),
-            mock.patch.object(ratings, "JfaGoAdminClient", return_value=jfa_dis),
-        ):
-            self.assertEqual(ratings.main(["jfa-profiles", "--apply"]), 1)
-            jfa_dis.create_profile.assert_not_called()
-
-        # 3. Default profile overwrite refused without --allow-default.
-        jf_ok = mock.Mock()
-        jf_ok.list_users.return_value = make_template_users()
-        jfa_def = mock.Mock()
-        jfa_def.list_profiles.return_value = {"default_profile": "Kids 6+", "profiles": {"Kids 6+": {}}}
-        with (
-            mock.patch.object(ratings, "JellyfinAdminClient", return_value=jf_ok),
-            mock.patch.object(ratings, "JfaGoAdminClient", return_value=jfa_def),
-        ):
-            self.assertEqual(ratings.main(["jfa-profiles", "--apply"]), 2)
-            jfa_def.delete_profile.assert_not_called()
-            jfa_def.create_profile.assert_not_called()
-
-        # 4. Dry-run never mutates.
-        jfa_dry = mock.Mock()
-        jfa_dry.list_profiles.return_value = {"default_profile": "Adult", "profiles": {"Kids 6+": {}}}
-        with (
-            mock.patch.object(ratings, "JellyfinAdminClient", return_value=jf_ok),
-            mock.patch.object(ratings, "JfaGoAdminClient", return_value=jfa_dry),
-        ):
-            self.assertEqual(ratings.main(["jfa-profiles"]), 0)
-            jfa_dry.delete_profile.assert_not_called()
-            jfa_dry.create_profile.assert_not_called()
-
-        # 5. Apply replaces existing 'Kids 6+', creates others, and verifies raw policies.
-        jfa_app = mock.Mock()
-        jfa_app.list_profiles.return_value = {"default_profile": "Adult", "profiles": {"Kids 6+": {}}}
+        summary_ok = {
+            "default_profile": "Adult",
+            "profiles": {
+                "Kids 6+": {"fromUser": "template-kids-6", "admin": False, "libraries": "2"},
+                "Kids 10+": {"fromUser": "template-kids-10", "admin": False, "libraries": "2"},
+                "Teens 12+": {"fromUser": "template-teens-12", "admin": False, "libraries": "2"},
+            },
+        }
         raw_by_name = {
             "Kids 6+": {
                 "name": "Kids 6+",
@@ -557,6 +564,9 @@ class TestDtoAndPolicyHelpers(unittest.TestCase):
                     "IsDisabled": False,
                     "IsAdministrator": False,
                     "EnableLiveTvAccess": False,
+                    "EnableLiveTvManagement": False,
+                    "EnableAllFolders": False,
+                    "EnabledFolders": ["fm", "fs"],
                     "BlockUnratedItems": list(ratings.BLOCK_UNRATED_ALL),
                 },
             },
@@ -567,6 +577,9 @@ class TestDtoAndPolicyHelpers(unittest.TestCase):
                     "IsDisabled": False,
                     "IsAdministrator": False,
                     "EnableLiveTvAccess": False,
+                    "EnableLiveTvManagement": False,
+                    "EnableAllFolders": False,
+                    "EnabledFolders": ["fm", "fs"],
                     "BlockUnratedItems": list(ratings.BLOCK_UNRATED_ALL),
                 },
             },
@@ -577,17 +590,79 @@ class TestDtoAndPolicyHelpers(unittest.TestCase):
                     "IsDisabled": False,
                     "IsAdministrator": False,
                     "EnableLiveTvAccess": False,
+                    "EnableLiveTvManagement": False,
+                    "EnableAllFolders": False,
+                    "EnabledFolders": ["fm", "fs"],
                     "BlockUnratedItems": list(ratings.BLOCK_UNRATED_ALL),
                 },
             },
         }
+
+        # 1. Missing template user refused.
+        jfa_miss = mock.Mock()
+        with (
+            mock.patch.object(ratings, "JellyfinAdminClient", return_value=make_jf(make_template_users(omit_t12=True))),
+            mock.patch.object(ratings, "JfaGoAdminClient", return_value=jfa_miss),
+        ):
+            self.assertEqual(ratings.main(["jfa-profiles", "--apply"]), 1)
+            jfa_miss.create_profile.assert_not_called()
+
+        # 2. Misconfigured template users refused (IsDisabled, EnableAllFolders, missing folder).
+        for jf_bad in (
+            make_jf(make_template_users(disabled_k6=True)),
+            make_jf(make_template_users(all_folders_k6=True)),
+        ):
+            jfa_dis = mock.Mock()
+            with (
+                mock.patch.object(ratings, "JellyfinAdminClient", return_value=jf_bad),
+                mock.patch.object(ratings, "JfaGoAdminClient", return_value=jfa_dis),
+            ):
+                self.assertEqual(ratings.main(["jfa-profiles", "--apply"]), 1)
+                jfa_dis.create_profile.assert_not_called()
+
+        with (
+            mock.patch.object(ratings, "JellyfinAdminClient", return_value=make_jf(make_template_users(), folders={"movies": "fm"})),
+            mock.patch.object(ratings, "JfaGoAdminClient", return_value=mock.Mock()),
+        ):
+            with self.assertRaises(RuntimeError):
+                ratings.main(["jfa-profiles", "--apply"])
+
+        jf_ok = make_jf(make_template_users())
+
+        # 3. Default profile overwrite refused without --allow-default.
+        jfa_def = mock.Mock()
+        jfa_def.list_profiles.return_value = {"default_profile": "Kids 6+", "profiles": {"Kids 6+": {}}}
+        with (
+            mock.patch.object(ratings, "JellyfinAdminClient", return_value=jf_ok),
+            mock.patch.object(ratings, "JfaGoAdminClient", return_value=jfa_def),
+        ):
+            self.assertEqual(ratings.main(["jfa-profiles", "--apply"]), 2)
+            jfa_def.create_profile.assert_not_called()
+
+        # 4. Dry-run never mutates.
+        jfa_dry = mock.Mock()
+        jfa_dry.list_profiles.return_value = {"default_profile": "Adult", "profiles": {"Kids 6+": {}}}
+        with (
+            mock.patch.object(ratings, "JellyfinAdminClient", return_value=jf_ok),
+            mock.patch.object(ratings, "JfaGoAdminClient", return_value=jfa_dry),
+        ):
+            self.assertEqual(ratings.main(["jfa-profiles"]), 0)
+            jfa_dry.create_profile.assert_not_called()
+
+        # 5. Apply when /profiles/raw succeeds (jfa-go >= 0.7): atomic upsert + summary & raw verification.
+        jfa_app = mock.Mock()
+        jfa_app.list_profiles.side_effect = [
+            {"default_profile": "Adult", "profiles": {"Kids 6+": {}}},
+            summary_ok,
+            summary_ok,
+            summary_ok,
+        ]
         jfa_app.get_raw_profile.side_effect = lambda name: raw_by_name[name]
         with (
             mock.patch.object(ratings, "JellyfinAdminClient", return_value=jf_ok),
             mock.patch.object(ratings, "JfaGoAdminClient", return_value=jfa_app),
         ):
             self.assertEqual(ratings.main(["jfa-profiles", "--apply"]), 0)
-            jfa_app.delete_profile.assert_called_once_with("Kids 6+")
             self.assertEqual(
                 jfa_app.create_profile.call_args_list,
                 [
@@ -598,18 +673,67 @@ class TestDtoAndPolicyHelpers(unittest.TestCase):
             )
             self.assertEqual(jfa_app.get_raw_profile.call_count, 3)
 
-        # 6. Post-create verification mismatch fails loudly.
-        jfa_bad = mock.Mock()
-        jfa_bad.list_profiles.return_value = {"default_profile": "Adult", "profiles": {}}
-        jfa_bad.get_raw_profile.return_value = {
-            "name": "Kids 6+",
-            "policy": {"MaxParentalRating": 6, "IsDisabled": True, "BlockUnratedItems": ["Movie"]},
-        }
+        # Raw policy mismatch fails loudly (IsDisabled=True and EnableAllFolders=True).
+        for bad_raw_pol in (
+            {
+                "MaxParentalRating": 6,
+                "IsDisabled": True,
+                "EnableAllFolders": False,
+                "EnabledFolders": ["fm", "fs"],
+                "BlockUnratedItems": ["Movie"],
+            },
+            {
+                "MaxParentalRating": 6,
+                "IsDisabled": False,
+                "EnableAllFolders": True,
+                "EnabledFolders": ["fm", "fs"],
+                "BlockUnratedItems": ["Movie"],
+            },
+        ):
+            jfa_bad = mock.Mock()
+            jfa_bad.list_profiles.side_effect = [
+                {"default_profile": "Adult", "profiles": {}},
+                summary_ok,
+            ]
+            jfa_bad.get_raw_profile.return_value = {"name": "Kids 6+", "policy": bad_raw_pol}
+            with (
+                mock.patch.object(ratings, "JellyfinAdminClient", return_value=jf_ok),
+                mock.patch.object(ratings, "JfaGoAdminClient", return_value=jfa_bad),
+            ):
+                self.assertEqual(ratings.main(["jfa-profiles", "--apply"]), 1)
+
+        # 6. Apply when /profiles/raw returns None (jfa-go 0.6.0 HTTP 404): summary verification succeeds.
+        jfa_v06 = mock.Mock()
+        jfa_v06.list_profiles.side_effect = [
+            {"default_profile": "Adult", "profiles": {"Kids 6+": {}}},
+            summary_ok,
+            summary_ok,
+            summary_ok,
+        ]
+        jfa_v06.get_raw_profile.return_value = None
         with (
             mock.patch.object(ratings, "JellyfinAdminClient", return_value=jf_ok),
-            mock.patch.object(ratings, "JfaGoAdminClient", return_value=jfa_bad),
+            mock.patch.object(ratings, "JfaGoAdminClient", return_value=jfa_v06),
         ):
-            self.assertEqual(ratings.main(["jfa-profiles", "--apply"]), 1)
+            self.assertEqual(ratings.main(["jfa-profiles", "--apply"]), 0)
+            self.assertEqual(jfa_v06.create_profile.call_count, 3)
+
+        # Summary verification mismatch fails loudly.
+        for bad_entry in (
+            {"fromUser": "template-kids-6", "admin": False, "libraries": "All"},
+            {"fromUser": "thomas", "admin": False, "libraries": "2"},
+            {"fromUser": "template-kids-6", "admin": True, "libraries": "2"},
+        ):
+            jfa_sum_bad = mock.Mock()
+            jfa_sum_bad.list_profiles.side_effect = [
+                {"default_profile": "Adult", "profiles": {}},
+                {"default_profile": "Adult", "profiles": {"Kids 6+": bad_entry}},
+            ]
+            with (
+                mock.patch.object(ratings, "JellyfinAdminClient", return_value=jf_ok),
+                mock.patch.object(ratings, "JfaGoAdminClient", return_value=jfa_sum_bad),
+            ):
+                self.assertEqual(ratings.main(["jfa-profiles", "--apply"]), 1)
 
 
 if __name__ == "__main__":

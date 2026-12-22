@@ -793,6 +793,7 @@ class JellyfinAdminClient:
         self._device_id = device_id
         self._timeout = timeout
         self._token = ""
+        self._cached_base_url = ""
         self._admin_user_id = ""
 
     def _base_url(self) -> str:
@@ -958,6 +959,7 @@ class JfaGoAdminClient:
         self._jfa_config_path = jfa_config_path
         self._timeout = timeout
         self._token = ""
+        self._cached_base_url = ""
 
     def _cfg(self) -> tuple[str, str, str, str]:
         ini = _parse_jfa_ini(self._jfa_config_path)
@@ -972,14 +974,19 @@ class JfaGoAdminClient:
         return port, url_base, username, password
 
     def _base_url(self) -> str:
+        if self._cached_base_url:
+            return self._cached_base_url
         if self._explicit_base_url:
-            return self._explicit_base_url
+            self._cached_base_url = self._explicit_base_url
+            return self._cached_base_url
         env_url = os.environ.get("JFA_GO_URL", "").strip().rstrip("/")
         if env_url:
-            return env_url
+            self._cached_base_url = env_url
+            return self._cached_base_url
         port, url_base, _, _ = self._cfg()
         ip = resolve_container_ip("jfa-go", ("traefik", "cinemistou_default"))
-        return f"http://{ip}:{port}{url_base}"
+        self._cached_base_url = f"http://{ip}:{port}{url_base}"
+        return self._cached_base_url
 
     def _login(self) -> str:
         _, _, username, password = self._cfg()
@@ -1018,14 +1025,14 @@ class JfaGoAdminClient:
     def list_profiles(self) -> dict[str, Any]:
         return dict(self._request("/profiles", method="GET") or {})
 
-    def get_raw_profile(self, name: str) -> dict[str, Any]:
+    def get_raw_profile(self, name: str) -> dict[str, Any] | None:
         encoded = urllib.parse.quote(name, safe="")
-        return dict(self._request(f"/profiles/raw/{encoded}", method="GET") or {})
-
-    def delete_profile(self, name: str) -> None:
-        resp = self._request("/profiles", method="DELETE", payload={"name": name})
-        if isinstance(resp, dict) and resp.get("success") is False:
-            raise RuntimeError(f"jfa-go refused to delete profile '{name}'")
+        try:
+            return dict(self._request(f"/profiles/raw/{encoded}", method="GET") or {})
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return None
+            raise
 
     def create_profile(
         self,
@@ -1035,16 +1042,14 @@ class JfaGoAdminClient:
         homescreen: bool = False,
         jellyseerr: bool = False,
     ) -> None:
-        resp = self._request(
-            "/profiles",
-            method="POST",
-            payload={
-                "name": name,
-                "id": user_id,
-                "homescreen": bool(homescreen),
-                "jellyseerr": bool(jellyseerr),
-            },
-        )
+        payload: dict[str, Any] = {
+            "name": name,
+            "id": user_id,
+            "homescreen": bool(homescreen),
+        }
+        if jellyseerr:
+            payload["jellyseerr"] = True
+        resp = self._request("/profiles", method="POST", payload=payload)
         if isinstance(resp, dict) and resp.get("success") is False:
             raise RuntimeError(f"jfa-go refused to create profile '{name}'")
 
@@ -1479,13 +1484,54 @@ def cmd_profiles(args: argparse.Namespace) -> int:
     return 0
 
 
+def _validate_tier_policy_dict(
+    pol: dict[str, Any],
+    *,
+    expected_max: int,
+    expected_folders: list[str],
+) -> list[str]:
+    issues: list[str] = []
+    if pol.get("MaxParentalRating") != expected_max:
+        issues.append(f"MaxParentalRating={pol.get('MaxParentalRating')!r} (expected {expected_max!r})")
+    if bool(pol.get("IsDisabled", False)):
+        issues.append("IsDisabled=True (jfa-go copies it verbatim and would disable accounts)")
+    if bool(pol.get("IsAdministrator", False)):
+        issues.append("IsAdministrator=True")
+    if bool(pol.get("EnableLiveTvAccess", False)):
+        issues.append("EnableLiveTvAccess=True")
+    if bool(pol.get("EnableLiveTvManagement", False)):
+        issues.append("EnableLiveTvManagement=True")
+    if bool(pol.get("EnableAllFolders", False)):
+        issues.append("EnableAllFolders=True")
+    actual_folders = {str(x).strip().lower() for x in (pol.get("EnabledFolders") or []) if str(x).strip()}
+    want_folders = {f.strip().lower() for f in expected_folders if f.strip()}
+    if not actual_folders or actual_folders != want_folders:
+        issues.append(f"EnabledFolders={sorted(actual_folders)!r} (expected {sorted(want_folders)!r})")
+    block_items = list(pol.get("BlockUnratedItems") or [])
+    if not block_items:
+        issues.append("BlockUnratedItems is empty")
+    invalid_unrated = sorted({"Season", "Episode"} & set(block_items))
+    if invalid_unrated:
+        issues.append(f"invalid BlockUnratedItems={invalid_unrated}")
+    return issues
+
+
 def cmd_jfa_profiles(args: argparse.Namespace) -> int:
     jf = JellyfinAdminClient()
     jfa = JfaGoAdminClient()
     users = {str(u.get("Name") or "").lower(): u for u in jf.list_users()}
+    folder_ids = jf.get_library_folder_ids()
 
-    validated: list[tuple[str, str, str, str, int]] = []
+    validated: list[tuple[str, str, str, str, int, list[str]]] = []
     for profile_name, template_user, tier_name in JFA_PROFILE_SPECS:
+        spec = TIERS[tier_name]
+        missing = [fname for fname in spec["folder_names"] if fname not in folder_ids]
+        if missing:
+            raise RuntimeError(
+                f"Missing required Jellyfin library folders for tier '{tier_name}': {missing} "
+                f"(found: {sorted(folder_ids)})"
+            )
+        expected_folders = [folder_ids[fname] for fname in spec["folder_names"]]
         u = users.get(template_user.lower())
         if u is None:
             print(
@@ -1502,22 +1548,12 @@ def cmd_jfa_profiles(args: argparse.Namespace) -> int:
             )
             return 1
         pol = u.get("Policy") or {}
-        expected_max = TIERS[tier_name]["max_parental_rating"]
-        block_items = list(pol.get("BlockUnratedItems") or [])
-        invalid_unrated = sorted({"Season", "Episode"} & set(block_items))
-        issues: list[str] = []
-        if pol.get("MaxParentalRating") != expected_max:
-            issues.append(f"MaxParentalRating={pol.get('MaxParentalRating')!r} (expected {expected_max!r})")
-        if bool(pol.get("IsDisabled", False)):
-            issues.append("IsDisabled=True (jfa-go copies it verbatim and would disable accounts)")
-        if bool(pol.get("IsAdministrator", False)):
-            issues.append("IsAdministrator=True")
-        if bool(pol.get("EnableLiveTvAccess", False)):
-            issues.append("EnableLiveTvAccess=True")
-        if not block_items:
-            issues.append("BlockUnratedItems is empty")
-        if invalid_unrated:
-            issues.append(f"invalid BlockUnratedItems={invalid_unrated}")
+        expected_max = spec["max_parental_rating"]
+        issues = _validate_tier_policy_dict(
+            pol,
+            expected_max=expected_max,
+            expected_folders=expected_folders,
+        )
         if issues:
             print(
                 f"ERROR: Template user '{template_user}' is misconfigured ({'; '.join(issues)}). "
@@ -1525,22 +1561,27 @@ def cmd_jfa_profiles(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 1
-        validated.append((profile_name, template_user, tier_name, uid, expected_max))
+        validated.append((profile_name, template_user, tier_name, uid, expected_max, expected_folders))
 
     listing = jfa.list_profiles() or {}
     existing_profiles = listing.get("profiles") or {}
     default_profile = str(listing.get("default_profile") or "")
+    mode = "APPLY" if args.apply else "DRY-RUN"
+    print(
+        f"[{mode}] Existing jfa-go profiles={sorted(existing_profiles)} "
+        f"default={default_profile or '<none>'}"
+    )
 
-    for profile_name, _, _, _, _ in validated:
+    for profile_name, _, _, _, _, _ in validated:
         if default_profile and profile_name == default_profile and not args.allow_default:
             print(
-                f"ERROR: Refusing to replace jfa-go default profile '{profile_name}' without --allow-default.",
+                f"ERROR: Refusing to replace jfa-go default profile '{profile_name}' without --allow-default. "
+                "If no adult default profile exists yet, check jfa-go profiles or pass --allow-default.",
                 file=sys.stderr,
             )
             return 2
 
-    mode = "APPLY" if args.apply else "DRY-RUN"
-    for profile_name, template_user, tier_name, uid, expected_max in validated:
+    for profile_name, template_user, tier_name, uid, expected_max, expected_folders in validated:
         action = "replace" if profile_name in existing_profiles else "create"
         print(
             f"[{mode}] Would {action} jfa-go profile '{profile_name}' from {template_user} "
@@ -1557,37 +1598,55 @@ def cmd_jfa_profiles(args: argparse.Namespace) -> int:
                 "re-select the default profile in jfa-go afterward.",
                 file=sys.stderr,
             )
-        if profile_name in existing_profiles:
-            jfa.delete_profile(profile_name)
         jfa.create_profile(profile_name, uid, homescreen=False, jellyseerr=False)
-        raw = jfa.get_raw_profile(profile_name) or {}
-        saved_pol = raw.get("policy") or {}
-        saved_block = list(saved_pol.get("BlockUnratedItems") or [])
-        verify_issues: list[str] = []
-        if saved_pol.get("MaxParentalRating") != expected_max:
-            verify_issues.append(
-                f"MaxParentalRating={saved_pol.get('MaxParentalRating')!r} (expected {expected_max!r})"
-            )
-        if bool(saved_pol.get("IsDisabled", False)):
-            verify_issues.append("IsDisabled=True")
-        if bool(saved_pol.get("IsAdministrator", False)):
-            verify_issues.append("IsAdministrator=True")
-        if bool(saved_pol.get("EnableLiveTvAccess", False)):
-            verify_issues.append("EnableLiveTvAccess=True")
-        if not saved_block:
-            verify_issues.append("BlockUnratedItems is empty")
-        if verify_issues:
+
+        after_profiles = (jfa.list_profiles() or {}).get("profiles") or {}
+        entry = after_profiles.get(profile_name)
+        summary_issues: list[str] = []
+        if not isinstance(entry, dict):
+            summary_issues.append("missing from GET /profiles")
+        else:
+            if entry.get("fromUser") != template_user:
+                summary_issues.append(f"fromUser={entry.get('fromUser')!r} (expected {template_user!r})")
+            if bool(entry.get("admin", False)):
+                summary_issues.append("admin=True")
+            expected_libs = str(len(expected_folders))
+            if str(entry.get("libraries") or "") != expected_libs:
+                summary_issues.append(f"libraries={entry.get('libraries')!r} (expected {expected_libs!r})")
+        if summary_issues:
             print(
-                f"ERROR: Post-create verification failed for jfa-go profile '{profile_name}': "
-                f"{'; '.join(verify_issues)}",
+                f"ERROR: Post-create summary verification failed for jfa-go profile '{profile_name}': "
+                f"{'; '.join(summary_issues)}",
                 file=sys.stderr,
             )
             return 1
-        print(
-            f"[APPLY] Verified jfa-go profile '{profile_name}': "
-            f"max={saved_pol.get('MaxParentalRating')} disabled={bool(saved_pol.get('IsDisabled', False))} "
-            f"liveTv={bool(saved_pol.get('EnableLiveTvAccess', False))} blockUnrated={len(saved_block)}"
-        )
+
+        raw = jfa.get_raw_profile(profile_name)
+        if raw is not None:
+            saved_pol = raw.get("policy") or {}
+            verify_issues = _validate_tier_policy_dict(
+                saved_pol,
+                expected_max=expected_max,
+                expected_folders=expected_folders,
+            )
+            if verify_issues:
+                print(
+                    f"ERROR: Post-create verification failed for jfa-go profile '{profile_name}': "
+                    f"{'; '.join(verify_issues)}",
+                    file=sys.stderr,
+                )
+                return 1
+            print(
+                f"[APPLY] Verified jfa-go profile '{profile_name}' (raw policy): "
+                f"max={saved_pol.get('MaxParentalRating')} disabled=False liveTv=False "
+                f"folders={sorted(expected_folders)} blockUnrated={len(saved_pol.get('BlockUnratedItems') or [])}"
+            )
+        else:
+            print(
+                f"[APPLY] Verified jfa-go profile '{profile_name}' "
+                f"(summary: fromUser={template_user}, admin=False, libraries={entry.get('libraries')}; "
+                "/profiles/raw unavailable on this jfa-go version)"
+            )
     return 0
 
 
