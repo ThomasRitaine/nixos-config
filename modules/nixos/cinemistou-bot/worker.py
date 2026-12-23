@@ -331,10 +331,86 @@ def _probe_file(path: Path) -> dict[str, Any]:
     }
 
 
-def _default_ingest_runner(cmd: list[str]) -> tuple[int, str]:
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    output = (proc.stdout + "\n" + proc.stderr).strip()
-    return proc.returncode, output
+def _signal_process_group(pid: int, sig: signal.Signals) -> None:
+    try:
+        os.killpg(pid, sig)
+    except OSError:
+        pass
+
+
+def _run_stoppable_subprocess(
+    cmd: list[str],
+    *,
+    stop_event: threading.Event,
+    timeout: float | None = None,
+) -> tuple[int, str, str]:
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+        start_new_session=True,
+    )
+    out_chunks: list[str] = []
+    err_chunks: list[str] = []
+
+    def _drain(stream: Any, bucket: list[str]) -> None:
+        if stream is None:
+            return
+        try:
+            bucket.append(stream.read())
+        finally:
+            stream.close()
+
+    t_out = threading.Thread(target=_drain, args=(proc.stdout, out_chunks), daemon=True)
+    t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    deadline = (time.monotonic() + timeout) if timeout is not None else None
+    while proc.poll() is None:
+        if deadline is not None and time.monotonic() >= deadline:
+            _signal_process_group(proc.pid, signal.SIGKILL)
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                pass
+            t_out.join(timeout=2.0)
+            t_err.join(timeout=2.0)
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        if stop_event.is_set():
+            _signal_process_group(proc.pid, signal.SIGTERM)
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                _signal_process_group(proc.pid, signal.SIGKILL)
+                try:
+                    proc.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    pass
+            break
+        stop_event.wait(0.25)
+
+    t_out.join(timeout=2.0)
+    t_err.join(timeout=2.0)
+    rc = proc.returncode if proc.returncode is not None else -signal.SIGTERM
+    return rc, "".join(out_chunks), "".join(err_chunks)
+
+
+def _default_ingest_runner(
+    cmd: list[str],
+    *,
+    stop_event: threading.Event | None = None,
+) -> tuple[int, str]:
+    if stop_event is None:
+        proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace", check=False)
+        output = (proc.stdout + "\n" + proc.stderr).strip()
+        return proc.returncode, output
+
+    rc, stdout, stderr = _run_stoppable_subprocess(cmd, stop_event=stop_event)
+    output = (stdout + "\n" + stderr).strip()
+    return rc, output
 
 
 def _attempt_tag(req_id: int, retry_count: int) -> str:
@@ -363,9 +439,10 @@ class MediaWorker:
         fah_marker: Path = FAH_MARKER,
         media_bin: str | None = None,
         probe_fn: Callable[[Path], dict[str, Any]] = _probe_file,
-        ingest_runner: Callable[[list[str]], tuple[int, str]] = _default_ingest_runner,
+        ingest_runner: Callable[[list[str]], tuple[int, str]] | None = None,
         now_fn: Callable[[], int] = lambda: int(time.time()),
-        jellyfin_poll_sleep_fn: Callable[[float], None] = time.sleep,
+        jellyfin_poll_sleep_fn: Callable[[float], None] | None = None,
+        stop_event: threading.Event | None = None,
     ) -> None:
         self.db = db or StateDB()
         self.secrets = secrets or SecretLoader()
@@ -398,9 +475,21 @@ class MediaWorker:
         self.fah_marker = fah_marker
         self.media_bin = media_bin or os.environ.get("CINEMISTOU_MEDIA_BIN", DEFAULT_MEDIA_BIN)
         self.probe_fn = probe_fn
-        self.ingest_runner = ingest_runner
+        self.stop_event = stop_event or threading.Event()
+        self.ingest_runner = (
+            ingest_runner
+            if ingest_runner is not None
+            else (lambda cmd: _default_ingest_runner(cmd, stop_event=self.stop_event))
+        )
         self.now_fn = now_fn
-        self.jellyfin_poll_sleep_fn = jellyfin_poll_sleep_fn
+        self.jellyfin_poll_sleep_fn = (
+            jellyfin_poll_sleep_fn
+            if jellyfin_poll_sleep_fn is not None
+            else (lambda secs: self.stop_event.wait(secs))
+        )
+
+    def _is_interrupted(self) -> bool:
+        return self.stop_event.is_set()
 
     def recover_fah_if_needed(self) -> None:
         if self.fah_marker.exists():
@@ -516,15 +605,13 @@ class MediaWorker:
         if not rar:
             return None, "no_video_files"
         with tempfile.TemporaryDirectory(prefix="cinemistou-probe-") as tmpdir:
-            proc = subprocess.run(
+            rc, _out, err = _run_stoppable_subprocess(
                 ["unar", "-f", "-q", "-o", tmpdir, str(rar)],
-                capture_output=True,
-                text=True,
+                stop_event=self.stop_event,
                 timeout=300,
-                check=False,
             )
-            if proc.returncode != 0:
-                return None, f"rar_extract_failed: {proc.stderr.strip()}"
+            if rc != 0:
+                return None, f"rar_extract_failed: {err.strip()}"
             extracted = _discover_video_files(Path(tmpdir))
             if not extracted:
                 return None, "rar_no_video_files"
@@ -716,10 +803,33 @@ class MediaWorker:
             self._fail_request(req, reason=f"Source path missing: {relpath}", alert_title="Cinemistou Missing File")
             return
 
+        if self._is_interrupted():
+            print(
+                f"worker interrupted before probe for req-{req_id}; leaving in processing for restart recovery",
+                file=sys.stderr,
+            )
+            self.db.audit("worker", "processing_interrupted", {"request_id": req_id, "stage": "probe"})
+            return
+
         try:
             probe_info, _mode_tag = self._probe_source(src_path)
         except Exception as exc:
+            if self._is_interrupted():
+                print(
+                    f"worker interrupted during probe for req-{req_id}; leaving in processing for restart recovery",
+                    file=sys.stderr,
+                )
+                self.db.audit("worker", "processing_interrupted", {"request_id": req_id, "stage": "probe"})
+                return
             self._fail_request(req, reason=f"probe_failed: {exc}", alert_title="Cinemistou Probe Failed")
+            return
+
+        if self._is_interrupted():
+            print(
+                f"worker interrupted during probe for req-{req_id}; leaving in processing for restart recovery",
+                file=sys.stderr,
+            )
+            self.db.audit("worker", "processing_interrupted", {"request_id": req_id, "stage": "probe"})
             return
 
         if probe_info is None:
@@ -799,6 +909,14 @@ class MediaWorker:
         if target.get("replace_existing"):
             cmd.append("--replace-episode-matches")
 
+        if self._is_interrupted():
+            print(
+                f"worker interrupted before ingest for req-{req_id}; leaving in processing for restart recovery",
+                file=sys.stderr,
+            )
+            self.db.audit("worker", "processing_interrupted", {"request_id": req_id, "stage": "ingest"})
+            return
+
         stopped_fah = False
         wrote_marker = False
         ingest_started_at = time.time()
@@ -819,6 +937,13 @@ class MediaWorker:
                         except OSError:
                             pass
                         wrote_marker = False
+            if self._is_interrupted():
+                print(
+                    f"worker interrupted before ingest launch for req-{req_id}; leaving in processing for restart recovery",
+                    file=sys.stderr,
+                )
+                self.db.audit("worker", "processing_interrupted", {"request_id": req_id, "stage": "ingest"})
+                return
             rc, out = self.ingest_runner(cmd)
         finally:
             if stopped_fah:
@@ -830,8 +955,23 @@ class MediaWorker:
                         pass
 
         if rc != 0:
+            if self._is_interrupted():
+                print(
+                    f"worker interrupted during ingest for req-{req_id} (rc={rc}); leaving in processing for restart recovery",
+                    file=sys.stderr,
+                )
+                self.db.audit("worker", "ingest_interrupted", {"request_id": req_id, "rc": rc})
+                return
             err_tail = out[-500:] if out else f"exit {rc}"
             self._fail_request(req, reason=f"ingest_failed: {err_tail}", alert_title="Cinemistou Ingest Failed")
+            return
+
+        if self._is_interrupted():
+            print(
+                f"worker interrupted after ingest for req-{req_id}; leaving in processing for restart recovery",
+                file=sys.stderr,
+            )
+            self.db.audit("worker", "processing_interrupted", {"request_id": req_id, "stage": "post_ingest"})
             return
 
         # Post-import rescan (wait for completion), subtitles, and Jellyfin refresh.
@@ -910,8 +1050,22 @@ class MediaWorker:
                 print(f"worker jellyfin notify error req-{req_id}: {exc}", file=sys.stderr)
 
             for attempt in range(JELLYFIN_POLL_MAX_ATTEMPTS):
+                if self.stop_event.is_set():
+                    print(
+                        f"worker interrupted during jellyfin poll for req-{req_id}; leaving in processing",
+                        file=sys.stderr,
+                    )
+                    self.db.audit("worker", "jellyfin_poll_interrupted", {"request_id": req_id, "attempt": attempt})
+                    return
                 if attempt > 0:
                     self.jellyfin_poll_sleep_fn(JELLYFIN_POLL_INTERVAL_SEC)
+                    if self.stop_event.is_set():
+                        print(
+                            f"worker interrupted during jellyfin poll for req-{req_id}; leaving in processing",
+                            file=sys.stderr,
+                        )
+                        self.db.audit("worker", "jellyfin_poll_interrupted", {"request_id": req_id, "attempt": attempt})
+                        return
                 if attempt == JELLYFIN_RENOTIFY_ATTEMPT:
                     try:
                         self.jellyfin.notify_media_updated(update_paths, update_type="Modified")
@@ -935,6 +1089,13 @@ class MediaWorker:
                 if jf_hit and jf_hit.get("cinemistou_url"):
                     watch_url = str(jf_hit["cinemistou_url"])
                     break
+        if self._is_interrupted() and not watch_url:
+            print(
+                f"worker interrupted during jellyfin poll for req-{req_id}; leaving in processing",
+                file=sys.stderr,
+            )
+            self.db.audit("worker", "jellyfin_poll_interrupted", {"request_id": req_id, "attempt": polls_done})
+            return
         yr = f" ({req['year']})" if req.get("year") else ""
         if jf_configured:
             self._sync_item_rating(req, jf_hit)
@@ -1078,6 +1239,8 @@ class MediaWorker:
         handled = 0
         now = self.now_fn()
         for req in self.db.list_requests_by_status(("downloading",)):
+            if self.stop_event.is_set():
+                break
             req_id = int(req["id"])
             try:
                 torrent = self._find_torrent_for_request(req)
@@ -1147,7 +1310,7 @@ def main() -> int:
     signal.signal(signal.SIGTERM, _handle_stop)
     signal.signal(signal.SIGINT, _handle_stop)
 
-    worker = MediaWorker()
+    worker = MediaWorker(stop_event=stop_event)
     worker.recover_fah_if_needed()
     recovered = worker.recover_stuck_processing()
     if recovered:

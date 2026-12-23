@@ -40,6 +40,27 @@ let
     fi
   '';
 
+  waitReqdSocketScript = pkgs.writeScript "cinemistou-reqd-wait-socket" ''
+    #!${pkgs.python3}/bin/python3
+    import os
+    import socket
+    import sys
+    import time
+
+    sock_path = os.environ.get("CINEMISTOU_SOCK_PATH", "/run/cinemistou-req/reqd.sock")
+    deadline = time.monotonic() + 20.0
+    while time.monotonic() < deadline:
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(1.0)
+                s.connect(sock_path)
+            sys.exit(0)
+        except OSError:
+            time.sleep(0.1)
+    print(f"Timed out waiting for {sock_path}", file=sys.stderr)
+    sys.exit(1)
+  '';
+
   cinemistouReqCli = pkgs.writeShellScriptBin "cinemistou-req" ''
     export PYTHONPATH="${botSrc}"
     exec ${pkgs.python3}/bin/python3 ${botSrc}/req_cli.py "$@"
@@ -173,6 +194,7 @@ in
         [ "-/home/app-manager/applications/cinemistou/req-bot/env" ]
         ++ lib.optionals hasJellyfinSecret [ config.age.secrets.cinemistou-bot-jellyfin.path ];
       ExecStart = "${pkgs.python3}/bin/python3 ${botSrc}/reqd.py";
+      ExecStartPost = "${waitReqdSocketScript}";
       Restart = "always";
       RestartSec = 3;
       MemoryMax = "512M";

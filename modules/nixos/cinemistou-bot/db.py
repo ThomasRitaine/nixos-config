@@ -579,6 +579,58 @@ class StateDB:
             )
         return self.get_request(request_id)
 
+    def retry_request(self, request_id: int) -> dict[str, Any]:
+        """Atomically reset a failed or stuck-processing request back to downloading."""
+        now = int(time.time())
+        with self._lock:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self.conn.execute(
+                    "SELECT id, status FROM requests WHERE id = ?",
+                    (request_id,),
+                ).fetchone()
+                if not row:
+                    self.conn.execute("ROLLBACK")
+                    raise ValueError(f"Request {request_id} not found")
+                prev_status = str(row["status"] or "")
+                if prev_status not in ("failed", "processing"):
+                    self.conn.execute("ROLLBACK")
+                    raise ValueError(
+                        f"Request {request_id} cannot be retried from status '{prev_status}' "
+                        "(expected 'failed' or 'processing')"
+                    )
+                cur = self.conn.execute(
+                    """
+                    UPDATE requests
+                    SET status = 'downloading', error = '', updated_at = ?
+                    WHERE id = ? AND status IN ('failed', 'processing')
+                    """,
+                    (now, request_id),
+                )
+                if cur.rowcount != 1:
+                    self.conn.execute("ROLLBACK")
+                    raise ValueError(f"Request {request_id} changed state concurrently; retry aborted")
+                self.conn.execute(
+                    "INSERT INTO audit_log (ts, actor, action, details_json) VALUES (?, ?, ?, ?)",
+                    (
+                        now,
+                        "admin",
+                        "request_retried",
+                        json.dumps({"request_id": request_id, "previous_status": prev_status}, ensure_ascii=False),
+                    ),
+                )
+                self.conn.execute("COMMIT")
+                return {
+                    "ok": True,
+                    "request_id": request_id,
+                    "previous_status": prev_status,
+                    "status": "downloading",
+                }
+            except Exception:
+                if self.conn.in_transaction:
+                    self.conn.execute("ROLLBACK")
+                raise
+
     def list_requests_by_status(self, statuses: tuple[str, ...]) -> list[dict[str, Any]]:
         if not statuses:
             return []

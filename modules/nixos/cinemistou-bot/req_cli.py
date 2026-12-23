@@ -96,6 +96,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--limit", type=int, default=20)
     sp.add_argument("--json", action="store_true")
 
+    sp = sub.add_parser("retry", help="Reset a failed or stuck-processing request back to downloading")
+    sp.add_argument("request_id", type=int)
+    sp.add_argument("--json", action="store_true")
+
     sp = sub.add_parser("tv-channels", help="List Jellyfin Live TV channels and current program")
     sp.add_argument("--query", default="")
     sp.add_argument("--limit", type=int, default=30)
@@ -171,6 +175,8 @@ def main(argv: list[str] | None = None) -> int:
                 {"requester_id": args.requester, "request_id": args.request_id, "limit": args.limit},
                 sock,
             )
+        elif args.cmd == "retry":
+            res = rpc_call("retry_request", {"request_id": args.request_id}, sock)
         elif args.cmd == "tv-channels":
             res = rpc_call("live_tv_channels", {"query": args.query, "limit": args.limit}, sock)
         elif args.cmd == "tv-guide":

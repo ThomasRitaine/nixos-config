@@ -519,6 +519,7 @@ class ReqService:
             "nudges_due": self._nudges_due,
             "nudge_sent": self._nudge_sent,
             "alert_admin": self._alert_admin,
+            "retry_request": self._retry_request,
         }
         fn = dispatch.get(method)
         if not fn:
@@ -1414,6 +1415,12 @@ class ReqService:
                 }
             )
         return out
+
+    def _retry_request(self, params: dict[str, Any]) -> dict[str, Any]:
+        raw_id = params.get("request_id")
+        if isinstance(raw_id, bool) or not isinstance(raw_id, int) or raw_id <= 0:
+            raise ValueError("request_id must be a positive integer")
+        return self.db.retry_request(raw_id)
 
     def _users_list(self, _: dict[str, Any]) -> list[dict[str, Any]]:
         return self.db.list_users()

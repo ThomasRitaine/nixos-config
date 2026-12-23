@@ -2217,5 +2217,492 @@ class TestAutoRatingSync(unittest.TestCase):
                 db.close()
 
 
+class TestWorkerSigtermAndRetry(unittest.TestCase):
+    def test_worker_sigterm_during_ingest_leaves_processing_and_recovers(self) -> None:
+        for rc, output in (
+            (20, "rsync error: received SIGINT, SIGTERM, or SIGHUP (code 20)"),
+            (143, ""),
+        ):
+            with self.subTest(rc=rc), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                dl_dir = root / "dl"
+                dl_dir.mkdir()
+                (dl_dir / "Banshee.S02E01.mkv").write_bytes(b"0" * (16 * 1024 * 1024))
+                s3 = root / "media-s3"
+                (s3 / "series" / "Banshee" / "Season 2").mkdir(parents=True)
+
+                db = StateDB(root / "state.db")
+                try:
+                    db.add_user("+33611112222", "Fares", "wa")
+                    req = db.create_request(
+                        requester_id="+33611112222",
+                        media_type="series",
+                        external_id=259765,
+                        arr_id=42,
+                        title="Banshee",
+                        year=2013,
+                        original_lang="eng",
+                        requested_lang="original",
+                        season_number=2,
+                        status="downloading",
+                        candidate={"size_gb": 14.0, "audio_class": "multi_vff"},
+                    )
+                    stop_event = threading.Event()
+                    sonarr = mock.Mock()
+                    sonarr.get_series.return_value = {"path": "/media/series/Banshee"}
+                    ntfy = mock.Mock()
+
+                    def fake_ingest(_cmd: list[str]) -> tuple[int, str]:
+                        stop_event.set()
+                        return rc, output
+
+                    worker = MediaWorker(
+                        db=db,
+                        sonarr=sonarr,
+                        bazarr=mock.Mock(),
+                        jellyfin=mock.Mock(),
+                        ntfy=ntfy,
+                        downloads_bot=dl_dir,
+                        media_s3=s3,
+                        fah_marker=root / ".fah-paused",
+                        probe_fn=lambda _p: {"audio_langs": {"eng"}, "track_count": 1, "needs_transcode": False},
+                        ingest_runner=fake_ingest,
+                        jellyfin_poll_sleep_fn=lambda _s: None,
+                        stop_event=stop_event,
+                    )
+                    torrent = {
+                        "hash": "abc123",
+                        "name": "Banshee.S02E01.mkv",
+                        "content_path": "/downloads/completed/cinemistou-bot/Banshee.S02E01.mkv",
+                        "progress": 1.0,
+                        "amount_left": 0,
+                        "downloaded": 1000,
+                    }
+                    worker._process_completed(req, torrent)
+
+                    cur = db.get_request(int(req["id"]))
+                    self.assertIsNotNone(cur)
+                    self.assertEqual(cur["status"], "processing")
+                    self.assertEqual(db.list_pending_notifications(limit=10), [])
+                    ntfy.notify_alert.assert_not_called()
+
+                    recovered = worker.recover_stuck_processing()
+                    self.assertEqual(recovered, 1)
+                    after = db.get_request(int(req["id"]))
+                    self.assertEqual(after["status"], "downloading")
+                finally:
+                    db.close()
+
+    def test_worker_stop_event_halts_process_once_and_jellyfin_poll(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dl_dir = root / "dl"
+            dl_dir.mkdir()
+            (dl_dir / "Movie.mkv").write_bytes(b"0" * (16 * 1024 * 1024))
+            s3 = root / "media-s3"
+            (s3 / "movies" / "Movie (2025)").mkdir(parents=True)
+
+            db = StateDB(root / "state.db")
+            try:
+                db.add_user("+33611112222", "Thomas", "wa")
+                r1 = db.create_request(
+                    requester_id="+33611112222",
+                    media_type="movie",
+                    external_id=101,
+                    arr_id=1,
+                    title="Movie",
+                    year=2025,
+                    original_lang="eng",
+                    requested_lang="original",
+                    season_number=None,
+                    status="downloading",
+                    candidate={"size_gb": 1.5, "audio_class": "original"},
+                )
+                stop_event = threading.Event()
+                stop_event.set()
+                qbt = mock.Mock()
+                worker_stopped = MediaWorker(
+                    db=db,
+                    qbt=qbt,
+                    ntfy=mock.Mock(),
+                    downloads_bot=dl_dir,
+                    media_s3=s3,
+                    fah_marker=root / ".fah-paused",
+                    stop_event=stop_event,
+                )
+                self.assertEqual(worker_stopped.process_once(), 0)
+                qbt.find_torrent_by_tag.assert_not_called()
+
+                stop_poll = threading.Event()
+                radarr = mock.Mock()
+                radarr.get_movie.return_value = {"path": "/media/movies/Movie (2025)"}
+                radarr.rescan_movie.return_value = {}
+                jf = mock.Mock()
+                jf.is_configured.return_value = True
+                jf.find_requested_item.return_value = None
+                ntfy = mock.Mock()
+
+                def stop_on_sleep(_s: float) -> None:
+                    stop_poll.set()
+
+                worker_poll = MediaWorker(
+                    db=db,
+                    radarr=radarr,
+                    bazarr=mock.Mock(),
+                    jellyfin=jf,
+                    ntfy=ntfy,
+                    downloads_bot=dl_dir,
+                    media_s3=s3,
+                    fah_marker=root / ".fah-paused",
+                    probe_fn=lambda _p: {"audio_langs": {"eng"}, "track_count": 1, "needs_transcode": False},
+                    ingest_runner=lambda _cmd: (0, "ok"),
+                    jellyfin_poll_sleep_fn=stop_on_sleep,
+                    stop_event=stop_poll,
+                )
+                torrent = {
+                    "hash": "m1",
+                    "name": "Movie.mkv",
+                    "content_path": "/downloads/completed/cinemistou-bot/Movie.mkv",
+                    "progress": 1.0,
+                    "amount_left": 0,
+                    "downloaded": 1000,
+                }
+                worker_poll._process_completed(r1, torrent)
+                cur = db.get_request(int(r1["id"]))
+                self.assertEqual(cur["status"], "processing")
+                ntfy.notify_alert.assert_not_called()
+                self.assertEqual(db.list_pending_notifications(limit=10), [])
+            finally:
+                db.close()
+
+    def test_reqd_retry_request_resets_failed_and_rejects_ready(self) -> None:
+        from reqd import ReqService
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = StateDB(root / "state.db")
+            try:
+                db.add_user("+33611112222", "Fares", "wa")
+                r_fail = db.create_request(
+                    requester_id="+33611112222",
+                    media_type="series",
+                    external_id=259765,
+                    arr_id=42,
+                    title="Banshee",
+                    year=2013,
+                    original_lang="eng",
+                    requested_lang="original",
+                    season_number=2,
+                    status="failed",
+                    candidate={"size_gb": 14.0, "audio_class": "multi_vff"},
+                )
+                db.update_request(int(r_fail["id"]), error="ingest_failed: boom")
+                r_ready = db.create_request(
+                    requester_id="+33611112222",
+                    media_type="movie",
+                    external_id=99,
+                    arr_id=1,
+                    title="Done Movie",
+                    year=2020,
+                    original_lang="eng",
+                    requested_lang="original",
+                    season_number=None,
+                    status="ready",
+                    candidate={"size_gb": 1.5, "audio_class": "original"},
+                )
+                svc = ReqService(
+                    db=db,
+                    jfa=mock.Mock(),
+                    mailer=mock.Mock(),
+                    ntfy=mock.Mock(),
+                )
+                res = svc.handle("retry_request", {"request_id": int(r_fail["id"])})
+                self.assertEqual(
+                    res,
+                    {
+                        "ok": True,
+                        "request_id": int(r_fail["id"]),
+                        "previous_status": "failed",
+                        "status": "downloading",
+                    },
+                )
+                updated = db.get_request(int(r_fail["id"]))
+                self.assertEqual(updated["status"], "downloading")
+                self.assertEqual(updated["error"], "")
+                audit_rows = db.conn.execute(
+                    "SELECT actor, action, details_json FROM audit_log WHERE action = 'request_retried'"
+                ).fetchall()
+                self.assertEqual(len(audit_rows), 1)
+                self.assertEqual(audit_rows[0]["actor"], "admin")
+                self.assertIn("failed", audit_rows[0]["details_json"])
+
+                with self.assertRaises(ValueError):
+                    svc.handle("retry_request", {"request_id": int(r_ready["id"])})
+                with self.assertRaises(ValueError):
+                    svc.handle("retry_request", {"request_id": 99999})
+                for bad_id in (True, False, 1.5, 0, -3, "1", None):
+                    with self.assertRaises(ValueError, msg=f"bad_id={bad_id!r}"):
+                        svc.handle("retry_request", {"request_id": bad_id})
+
+                r_proc = db.create_request(
+                    requester_id="+33611112222",
+                    media_type="series",
+                    external_id=259765,
+                    arr_id=42,
+                    title="Banshee",
+                    year=2013,
+                    original_lang="eng",
+                    requested_lang="original",
+                    season_number=1,
+                    status="processing",
+                    candidate={"size_gb": 15.0, "audio_class": "multi_vff"},
+                )
+                res_proc = svc.handle("retry_request", {"request_id": int(r_proc["id"])})
+                self.assertEqual(res_proc["previous_status"], "processing")
+                self.assertEqual(db.get_request(int(r_proc["id"]))["status"], "downloading")
+
+                with mock.patch("req_cli.rpc_call", return_value={"ok": True}) as rpc_mock:
+                    rc = req_cli.main(["retry", "42", "--json"])
+                self.assertEqual(rc, 0)
+                rpc_mock.assert_called_once_with("retry_request", {"request_id": 42}, None)
+            finally:
+                db.close()
+
+    def test_default_ingest_runner_kills_process_group_on_stop_event(self) -> None:
+        import signal
+        from worker import _default_ingest_runner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_file = Path(tmp) / "grandchild.pid"
+            script = f'sleep 60 & echo $! > "{pid_file}"; wait'
+            stop_event = threading.Event()
+            timer = threading.Timer(0.25, stop_event.set)
+            timer.start()
+            t0 = time.monotonic()
+            try:
+                rc, _out = _default_ingest_runner(["bash", "-c", script], stop_event=stop_event)
+            finally:
+                timer.cancel()
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 4.0)
+            self.assertNotEqual(rc, 0)
+            self.assertTrue(pid_file.exists())
+            gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            # Give kernel a brief moment to reap the killed grandchild.
+            dead = False
+            for _ in range(20):
+                try:
+                    os.kill(gc_pid, 0)
+                except ProcessLookupError:
+                    dead = True
+                    break
+                time.sleep(0.05)
+            if not dead:
+                try:
+                    os.kill(gc_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            self.assertTrue(dead, f"Grandchild pid {gc_pid} survived process-group kill")
+
+    def test_external_sigterm_without_stop_event_fails_and_alerts(self) -> None:
+        import signal
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dl_dir = root / "dl"
+            dl_dir.mkdir()
+            (dl_dir / "Show.mkv").write_bytes(b"0" * (16 * 1024 * 1024))
+            s3 = root / "media-s3"
+            (s3 / "movies" / "Show (2025)").mkdir(parents=True)
+
+            db = StateDB(root / "state.db")
+            try:
+                db.add_user("+33611112222", "Fares", "wa")
+                req = db.create_request(
+                    requester_id="+33611112222",
+                    media_type="movie",
+                    external_id=101,
+                    arr_id=1,
+                    title="Show",
+                    year=2025,
+                    original_lang="eng",
+                    requested_lang="original",
+                    season_number=None,
+                    status="downloading",
+                    candidate={"size_gb": 1.5, "audio_class": "original"},
+                )
+                ntfy = mock.Mock()
+                worker = MediaWorker(
+                    db=db,
+                    radarr=mock.Mock(get_movie=lambda _id: {"path": "/media/movies/Show (2025)"}),
+                    bazarr=mock.Mock(),
+                    jellyfin=mock.Mock(),
+                    ntfy=ntfy,
+                    downloads_bot=dl_dir,
+                    media_s3=s3,
+                    fah_marker=root / ".fah-paused",
+                    probe_fn=lambda _p: {"audio_langs": {"eng"}, "track_count": 1, "needs_transcode": False},
+                    ingest_runner=lambda _cmd: (-signal.SIGTERM, ""),
+                    stop_event=threading.Event(),
+                )
+                torrent = {
+                    "hash": "t1",
+                    "name": "Show.mkv",
+                    "content_path": "/downloads/completed/cinemistou-bot/Show.mkv",
+                    "progress": 1.0,
+                    "amount_left": 0,
+                    "downloaded": 1000,
+                }
+                worker._process_completed(req, torrent)
+                cur = db.get_request(int(req["id"]))
+                self.assertEqual(cur["status"], "failed")
+                ntfy.notify_alert.assert_called_once()
+            finally:
+                db.close()
+
+    def test_stop_event_during_rar_probe_and_fah_stop_and_final_poll(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dl_dir = root / "dl"
+            dl_dir.mkdir()
+            (dl_dir / "Movie.mkv").write_bytes(b"0" * (16 * 1024 * 1024))
+            s3 = root / "media-s3"
+            (s3 / "movies" / "Movie (2025)").mkdir(parents=True)
+
+            db = StateDB(root / "state.db")
+            try:
+                db.add_user("+33611112222", "Thomas", "wa")
+                torrent = {
+                    "hash": "m1",
+                    "name": "Movie.mkv",
+                    "content_path": "/downloads/completed/cinemistou-bot/Movie.mkv",
+                    "progress": 1.0,
+                    "amount_left": 0,
+                    "downloaded": 1000,
+                }
+
+                # 1. stop_event during _probe_source returning None ("rar_extract_failed").
+                r_probe = db.create_request(
+                    requester_id="+33611112222",
+                    media_type="movie",
+                    external_id=101,
+                    arr_id=1,
+                    title="Movie",
+                    year=2025,
+                    original_lang="eng",
+                    requested_lang="original",
+                    season_number=None,
+                    status="downloading",
+                    candidate={"size_gb": 1.5, "audio_class": "original"},
+                )
+                stop_probe = threading.Event()
+                ntfy_probe = mock.Mock()
+                worker_probe = MediaWorker(
+                    db=db,
+                    ntfy=ntfy_probe,
+                    downloads_bot=dl_dir,
+                    media_s3=s3,
+                    fah_marker=root / ".fah-paused",
+                    stop_event=stop_probe,
+                )
+
+                def fake_probe(_src: Path) -> tuple[None, str]:
+                    stop_probe.set()
+                    return None, "rar_extract_failed: terminated"
+
+                with mock.patch.object(worker_probe, "_probe_source", side_effect=fake_probe):
+                    worker_probe._process_completed(r_probe, torrent)
+                self.assertEqual(db.get_request(int(r_probe["id"]))["status"], "processing")
+                ntfy_probe.notify_alert.assert_not_called()
+
+                # 2. stop_event during fah.stop() skips ingest_runner and restarts fah.
+                r_fah = db.create_request(
+                    requester_id="+33611112222",
+                    media_type="movie",
+                    external_id=102,
+                    arr_id=2,
+                    title="Movie2",
+                    year=2025,
+                    original_lang="eng",
+                    requested_lang="original",
+                    season_number=None,
+                    status="downloading",
+                    candidate={"size_gb": 4.0, "audio_class": "original", "needs_downscale": True},
+                )
+                stop_fah = threading.Event()
+                fah = mock.Mock()
+                fah.is_running.return_value = True
+
+                def stop_fah_side_effect() -> bool:
+                    stop_fah.set()
+                    return True
+
+                fah.stop.side_effect = stop_fah_side_effect
+                fah.start.return_value = True
+                ingest_mock = mock.Mock(return_value=(0, "ok"))
+                worker_fah = MediaWorker(
+                    db=db,
+                    radarr=mock.Mock(get_movie=lambda _id: {"path": "/media/movies/Movie (2025)"}),
+                    bazarr=mock.Mock(),
+                    jellyfin=mock.Mock(),
+                    ntfy=mock.Mock(),
+                    fah=fah,
+                    downloads_bot=dl_dir,
+                    media_s3=s3,
+                    fah_marker=root / ".fah-paused",
+                    probe_fn=lambda _p: {"audio_langs": {"eng"}, "track_count": 1, "needs_transcode": True},
+                    ingest_runner=ingest_mock,
+                    stop_event=stop_fah,
+                )
+                worker_fah._process_completed(r_fah, torrent)
+                ingest_mock.assert_not_called()
+                fah.start.assert_called_once()
+                self.assertEqual(db.get_request(int(r_fah["id"]))["status"], "processing")
+
+                # 3. stop_event set during find_requested_item() skips timeout alert & ready transition.
+                r_last = db.create_request(
+                    requester_id="+33611112222",
+                    media_type="movie",
+                    external_id=103,
+                    arr_id=3,
+                    title="Movie3",
+                    year=2025,
+                    original_lang="eng",
+                    requested_lang="original",
+                    season_number=None,
+                    status="downloading",
+                    candidate={"size_gb": 1.5, "audio_class": "original"},
+                )
+                stop_last = threading.Event()
+                jf = mock.Mock()
+                jf.is_configured.return_value = True
+
+                def fake_find(*_args, **_kw):
+                    stop_last.set()
+                    return None
+
+                jf.find_requested_item.side_effect = fake_find
+                ntfy_last = mock.Mock()
+                worker_last = MediaWorker(
+                    db=db,
+                    radarr=mock.Mock(get_movie=lambda _id: {"path": "/media/movies/Movie (2025)"}, rescan_movie=lambda _id: {}),
+                    bazarr=mock.Mock(),
+                    jellyfin=jf,
+                    ntfy=ntfy_last,
+                    downloads_bot=dl_dir,
+                    media_s3=s3,
+                    fah_marker=root / ".fah-paused",
+                    probe_fn=lambda _p: {"audio_langs": {"eng"}, "track_count": 1, "needs_transcode": False},
+                    ingest_runner=lambda _cmd: (0, "ok"),
+                    jellyfin_poll_sleep_fn=lambda _s: None,
+                    stop_event=stop_last,
+                )
+                worker_last._process_completed(r_last, torrent)
+                self.assertEqual(db.get_request(int(r_last["id"]))["status"], "processing")
+                ntfy_last.notify_alert.assert_not_called()
+            finally:
+                db.close()
+
+
 if __name__ == "__main__":
     unittest.main()
